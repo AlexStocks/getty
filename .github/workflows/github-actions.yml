@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Check License Header
-        uses: apache/skywalking-eyes/header@01a13f3869435d1b7813fd03430bc306e68c6340 # verified main, post-v0.8.0
+        uses: apache/skywalking-eyes/header@efe45bd3b405b0cf90480d96a405f4c65902b264 # verified main, post-v0.8.0
         with:
           config: .licenserc.yaml
           mode: check
