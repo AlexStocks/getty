@@ -455,7 +455,19 @@ The server starts the event loop through the `RunEventLoop` method:
 
 ```go
 func (s *server) RunEventLoop(newSession NewSessionCallback) {
+    if s.IsClosed() {
+        return
+    }
+
+    var wssConfig *tls.Config
+    if s.endPointType == WSS_SERVER {
+        wssConfig = s.buildWSSTLSConfig()
+    }
+
     if err := s.listen(); err != nil {
+        if perrors.Cause(err) == errServerClosed {
+            return
+        }
         panic(fmt.Errorf("server.listen() = error:%+v", perrors.WithStack(err)))
     }
 
@@ -464,10 +476,8 @@ func (s *server) RunEventLoop(newSession NewSessionCallback) {
         s.runTCPEventLoop(newSession)
     case UDP_ENDPOINT:
         s.runUDPEventLoop(newSession)
-    case WS_SERVER:
-        s.runWSEventLoop(newSession)
-    case WSS_SERVER:
-        s.runWSSEventLoop(newSession)
+    case WS_SERVER, WSS_SERVER:
+        s.runWSEventLoop(newSession, wssConfig)
     default:
         panic(fmt.Sprintf("illegal server type %s", s.endPointType.String()))
     }
