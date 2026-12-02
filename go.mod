@@ -1,6 +1,6 @@
 module github.com/AlexStocks/getty
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/AlexStocks/goext v0.3.3
@@ -35,6 +35,6 @@ require (
 	github.com/yusufpapurcu/wmi v1.2.2 // indirect
 	go.uber.org/multierr v1.10.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/net v0.55.0 // indirect
-	golang.org/x/sys v0.45.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )
