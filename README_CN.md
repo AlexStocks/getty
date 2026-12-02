@@ -432,11 +432,14 @@ type PacketServer interface {
 #### 服务端关闭
 
 `Server.Close()` 停止接受连接，通常会等待已登记的事件循环退出。TCP/UDP
-的 `NewSessionCallback` 或 `OnOpen` 初始化回调活跃期间，它发起关闭但不等待
+的 `NewSessionCallback`、`OnOpen` 初始化回调活跃期间，或已接受的 TCP 连接仍在
+完成 TLS 握手时，它发起关闭但不等待
 这些循环退出，因此可以在这两个回调中直接调用，不会等待当前回调所在的
-goroutine 结束。
+goroutine 结束（同步执行的 TLS 配置钩子，如 `GetConfigForClient`、
+`GetCertificate`，同样可以直接调用 `Close()`）。
 
-这个例外作用于整个服务端：初始化回调活跃期间，外部 goroutine 调用 `Close()`
+这个例外作用于整个服务端：初始化回调或 TLS 握手活跃期间，外部 goroutine 调用
+`Close()`
 也可能在事件循环退出前返回。这不是对调用者 goroutine 身份的识别。
 应先让回调返回；如果需要等待循环退出，在回调结束后从外部再次调用
 `Close()`。不要在回调内等待第二次调用完成。初始化回调返回错误或发生 panic
@@ -446,7 +449,8 @@ goroutine 结束。
 accept goroutine 上。已建立 TCP 连接但不发 ClientHello 的 TLS 客户端会在
 `WithServerTlsHandshakeTimeout`（默认 3 秒）到期时被断开，不会阻塞新连接；
 缓慢的 `OnOpen` 也不会阻止其他客户端被接受。`Server.Close()` 会取消仍在进行
-的握手。因此不同连接的 `NewSessionCallback` 和 `OnOpen` 可能并发执行，共享
+的握手并立即返回，不等待它结束；需要等待清理时在之后再调用一次 `Close()`。
+因此不同连接的 `NewSessionCallback` 和 `OnOpen` 可能并发执行，共享
 状态需要自行同步。
 
 WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，

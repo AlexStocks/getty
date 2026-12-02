@@ -19,9 +19,11 @@ package getty
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -254,4 +256,72 @@ func TestTCPAcceptContinuesWhileOnOpenBlocks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("a blocked OnOpen stopped the accept loop from serving another connection")
 	}
+}
+
+// TestServerCloseFromTLSConfigHook is the regression test for the shutdown
+// self-wait found in review: GetConfigForClient runs synchronously inside the
+// handshake, on the startup goroutine registered in s.wg. If the hook calls
+// Close(), Close must not wait for that goroutine to finish the handshake the
+// hook itself is blocking.
+func TestServerCloseFromTLSConfigHook(t *testing.T) {
+	ca := newTestCertificateAuthority(t)
+	var srv *server
+	hookReturned := make(chan struct{}, 1)
+	var sessions atomic.Int32
+	config := &tls.Config{
+		Certificates: []tls.Certificate{ca.issue(t, "tls accept server", true)},
+		MinVersion:   tls.VersionTLS12,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			srv.Close()
+			select {
+			case hookReturned <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("config hook closed the server")
+		},
+	}
+	srv = newServer(TCP_SERVER,
+		WithLocalAddress("127.0.0.1:0"),
+		WithServerSslEnabled(true),
+		WithServerTlsConfigBuilder(&listenerTLSConfigBuilder{config: config}),
+	)
+	srv.RunEventLoop(func(ss Session) error {
+		sessions.Add(1)
+		ss.SetPkgHandler(wholeBufferReadWriter{})
+		return nil
+	})
+	addr := srv.Listener().Addr().String()
+
+	raw, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}).Handshake(); err == nil {
+		t.Fatal("the handshake succeeded although the config hook rejected it")
+	}
+
+	select {
+	case <-hookReturned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Close() from GetConfigForClient did not return")
+	}
+
+	// The handshake goroutine must still exit; a Close from outside the hook
+	// waits for it.
+	closed := make(chan struct{})
+	go func() {
+		srv.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Close after the TLS config hook returned did not finish")
+	}
+	if got := sessions.Load(); got != 0 {
+		t.Fatalf("NewSessionCallback ran %d times after the hook closed the server", got)
+	}
+	assertPeerClosed(t, raw, "Server.Close from the TLS config hook")
 }

@@ -433,12 +433,15 @@ type PacketServer interface {
 
 `Server.Close()` stops accepting connections and normally waits for registered
 event loops to exit. While a TCP/UDP `NewSessionCallback` or `OnOpen` callback is
-active, it initiates shutdown without waiting for those
-loops. This allows these callbacks to call `Close()` directly without waiting for
-their own goroutine to finish.
+active, or an accepted TCP connection is still completing its TLS handshake, it
+initiates shutdown without waiting for those
+loops. This allows these callbacks - and a synchronous TLS config hook such as
+`GetConfigForClient` or `GetCertificate` - to call `Close()` directly without
+waiting for their own goroutine to finish.
 
 This exception applies to the whole server: an external goroutine calling
-`Close()` while an initialization callback is active may also return before the event loops
+`Close()` while an initialization callback or TLS handshake is active may also
+return before the event loops
 exit. It does not identify which goroutine called `Close()`. Let initialization
 return; call `Close()` again from outside the callbacks afterwards if the caller
 needs to wait for loop termination. Do not wait inside the callback for that
@@ -450,7 +453,9 @@ on its own goroutine, not on the accept goroutine. A TLS client that finishes th
 TCP handshake and then sends no ClientHello is disconnected when
 `WithServerTlsHandshakeTimeout` expires (3 seconds by default) instead of holding
 up new connections, and a slow `OnOpen` does not stop other clients from being
-accepted. `Server.Close()` cancels a handshake that is still in progress.
+accepted. `Server.Close()` cancels a handshake that is still in progress and
+returns without waiting for it; call `Close()` again afterwards to wait for
+cleanup.
 `NewSessionCallback` and `OnOpen` for different connections may therefore run
 concurrently; guard shared state.
 

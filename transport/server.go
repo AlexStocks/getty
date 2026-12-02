@@ -59,7 +59,8 @@ var (
 // Server accepts connections and manages its registered event loops.
 // Close normally waits for those loops to exit, and for accepted connections
 // whose startup is still in progress. While any TCP/UDP session
-// NewSessionCallback or OnOpen callback is active, Close
+// NewSessionCallback or OnOpen callback is active, or an accepted TCP connection
+// is still completing its TLS handshake, Close
 // initiates shutdown without waiting for the loops, even when called by another
 // goroutine. Callbacks must return so initialization and loop cleanup can finish;
 // call Close again after callbacks finish to wait. This is endpoint-wide activity tracking,
@@ -429,7 +430,12 @@ func (s *server) acceptConn() (net.Conn, error) {
 // deadline, means callbacks always run on an established connection.
 func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Session, error) {
 	if tlsConn, ok := conn.(*tls.Conn); ok {
-		if err := s.handshakeTLS(tlsConn); err != nil {
+		// The handshake is counted as initialization: a synchronous TLS config
+		// hook (GetConfigForClient, GetCertificate) runs on this goroutine and
+		// may call Close, which must return instead of waiting for the handshake
+		// it is blocking. A handshake started from another goroutine is also
+		// interrupted by doneCtx, so the shortened wait does not delay shutdown.
+		if err := s.invokeInitCallback(func() error { return s.handshakeTLS(tlsConn) }); err != nil {
 			return nil, err
 		}
 	}
@@ -853,7 +859,8 @@ func (s *server) PacketConn() net.PacketConn {
 }
 
 // Close stops accepting connections. It waits for registered event loops unless
-// a TCP/UDP initialization callback is active; see Server for the caller contract.
+// a TCP/UDP initialization callback or a TCP TLS handshake is active; see Server
+// for the caller contract.
 func (s *server) Close() {
 	s.stop()
 	s.lock.RLock()
