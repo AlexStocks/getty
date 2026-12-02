@@ -20,6 +20,7 @@ package getty
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +50,67 @@ import (
 type PackageHandler struct{}
 
 var errTestTLSConfig = errors.New("test TLS config failure")
+
+func TestWebSocketClientReconnectsAfterShortLivedConnection(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		name := "ws"
+		if secure {
+			name = "wss"
+		}
+		t.Run(name, func(t *testing.T) {
+			var connections atomic.Int32
+			upgrader := websocket.Upgrader{}
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				connections.Add(1)
+				time.Sleep(10 * time.Millisecond)
+				_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+				_ = conn.Close()
+			}))
+			if secure {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			t.Cleanup(server.Close)
+
+			const interval = 100 * time.Millisecond
+			options := []ClientOption{
+				WithConnectionNumber(1),
+				WithReconnectInterval(int(interval)),
+			}
+			var clt Client
+			if secure {
+				cert := filepath.Join(t.TempDir(), "server.crt")
+				certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+				if err := os.WriteFile(cert, certificate, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				options = append(options, WithServerAddress("wss"+strings.TrimPrefix(server.URL, "https")), WithRootCertificateFile(cert))
+				clt = NewWSSClient(options...)
+			} else {
+				options = append(options, WithServerAddress("ws"+strings.TrimPrefix(server.URL, "http")))
+				clt = NewWSClient(options...)
+			}
+			t.Cleanup(clt.Close)
+			go clt.RunEventLoop(func(ss Session) error {
+				ss.SetPkgHandler(&PackageHandler{})
+				ss.SetEventListener(&recordingEventListener{})
+				return nil
+			})
+
+			time.Sleep(550 * time.Millisecond)
+			clt.Close()
+			count := connections.Load()
+			if count < 2 || count > 10 {
+				t.Fatalf("%s client made %d connections in 550ms with a 100ms reconnect interval, want 2..10", name, count)
+			}
+		})
+	}
+}
 
 // Exercise the real receive loop: earlier reconnect tests triggered stop
 // directly and could not catch EOF suppression or successful short-lived dials.
