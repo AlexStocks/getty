@@ -151,6 +151,9 @@ type session struct {
 	period         time.Duration
 	heartbeatTimer *gxtime.Timer
 	lifecycle      *sessionLifecycle
+	// timerWheel, when set, replaces defaultTimerWheel for the heartbeat.
+	// Tests use a stopped wheel to make AddTimer fail.
+	timerWheel *gxtime.TimerWheel
 
 	// done
 	wait time.Duration
@@ -1073,12 +1076,16 @@ func (s *session) beginStartup() bool {
 // goroutine that calls run for long (about 21ms at most).
 var heartbeatRetryDelays = [...]time.Duration{time.Millisecond, 4 * time.Millisecond, 16 * time.Millisecond}
 
-// startHeartbeat installs the heartbeat timer on wheel unless the session is
-// already closed. It retries a refused AddTimer a few times and returns the
-// last error if the wheel still has no room or has been stopped.
-func (s *session) startHeartbeat(wheel *gxtime.TimerWheel) error {
+// startHeartbeat installs the heartbeat timer unless the session is already
+// closed. It retries a refused AddTimer a few times and returns the last error
+// if the wheel still has no room or has been stopped.
+func (s *session) startHeartbeat() error {
 	for attempt := 0; ; attempt++ {
 		s.lock.Lock()
+		wheel := s.timerWheel
+		if wheel == nil {
+			wheel = defaultTimerWheel
+		}
 		// #129: OnOpen may have closed the session (directly, or from a goroutine
 		// it handed the session to), in which case stop() already ran
 		// stopHeartbeat() while heartbeatTimer was still nil. A TimerLoop
@@ -1110,15 +1117,14 @@ func (s *session) startHeartbeat(wheel *gxtime.TimerWheel) error {
 
 // run opens the session and starts its heartbeat and read loop. Startup itself
 // is tracked so reset requests from OnOpen wait for initialization to unwind.
-func (s *session) run() {
-	s.runWithTimerWheel(defaultTimerWheel)
-}
-
-// runWithTimerWheel is run with the heartbeat wheel passed in, so tests can
-// use a wheel that refuses timers without touching defaultTimerWheel.
-func (s *session) runWithTimerWheel(wheel *gxtime.TimerWheel) {
+//
+// run returns an error only when the heartbeat timer could not be installed.
+// The session is then already closed, and its OnError and OnClose follow on the
+// session's own goroutine. Other startup failures, such as an OnOpen error,
+// are handled here and return nil.
+func (s *session) run() error {
 	if !s.beginStartup() {
-		return
+		return nil
 	}
 	defer s.grWG.Done()
 	if s.Connection == nil || s.listener == nil || s.writer == nil {
@@ -1139,21 +1145,29 @@ func (s *session) runWithTimerWheel(wheel *gxtime.TimerWheel) {
 		// process. Tear it down the way handlePackage does.
 		s.Close()
 		s.gc()
-		return
+		return nil
 	}
 
-	if err := s.startHeartbeat(wheel); err != nil {
+	if err := s.startHeartbeat(); err != nil {
 		// #189: this runs on the accept or connect goroutine, where a panic
-		// kills the process. OnOpen has already succeeded, so end the session
-		// the way handlePackage does after a read error: stop, OnError,
-		// OnClose, gc. No read loop is started.
+		// kills the process. OnOpen has already succeeded, so the session ends
+		// the way a started one does: stop, OnError, OnClose, gc, without a
+		// read loop. Close now, so the caller sees an inactive session.
 		err = perrors.WithMessage(err, "failed to add heartbeat timer")
 		log.Errorf("[session.run] session %s: %v, closing it", s.Stat(), err)
 		s.Close()
-		s.invokeEventCallback("OnError", func() { s.listener.OnError(s, err) })
-		s.invokeEventCallback("OnClose", func() { s.listener.OnClose(s) })
-		s.gc()
-		return
+		// PR #206 review: the callbacks must not run on the caller's goroutine.
+		// A TCP/UDP server counts that goroutine in server.wg, so a callback
+		// calling Server.Close() would wait for itself. Run the teardown on a
+		// session goroutine instead, tracked like the read loop, so Reset waits
+		// for it. Startup still holds grWG here, so the count never drops to 0.
+		s.grNum.Add(1)
+		s.grWG.Add(1)
+		go func() {
+			defer s.grWG.Done()
+			s.shutdown(err)
+		}()
+		return err
 	}
 
 	s.grNum.Add(1)
@@ -1163,6 +1177,7 @@ func (s *session) runWithTimerWheel(wheel *gxtime.TimerWheel) {
 		defer s.grWG.Done()
 		s.handlePackage()
 	}()
+	return nil
 }
 
 func (s *session) addTask(pkg any) {
@@ -1200,29 +1215,36 @@ func (s *session) addTask(pkg any) {
 	f()
 }
 
+// shutdown ends a session goroutine counted in grNum: it stops the session,
+// delivers OnError (when err is set) and OnClose, then detaches resources. It
+// runs on that goroutine, which is where OnError and OnClose are delivered.
+func (s *session) shutdown(err error) {
+	defer s.gc()
+	grNum := s.grNum.Add(-1)
+	log.Infof("%s, [session.shutdown] gr will exit now, left gr num %d", s.sessionToken(), grNum)
+	s.stop()
+	if err != nil {
+		log.Errorf("%s, [session.shutdown] error:%+v", s.sessionToken(), perrors.WithStack(err))
+		if s.listener != nil {
+			s.invokeEventCallback("OnError", func() { s.listener.OnError(s, err) })
+		}
+	}
+	if s.listener != nil {
+		s.invokeEventCallback("OnClose", func() { s.listener.OnClose(s) })
+	}
+}
+
 func (s *session) handlePackage() {
 	var err error
 
 	defer func() {
-		defer s.gc()
 		if r := recover(); r != nil {
 			const size = 64 << 10
 			rBuf := make([]byte, size)
 			rBuf = rBuf[:runtime.Stack(rBuf, false)]
 			log.Errorf("[session.handlePackage] panic session %s: err=%s\n%s", s.sessionToken(), r, rBuf)
 		}
-		grNum := s.grNum.Add(-1)
-		log.Infof("%s, [session.handlePackage] gr will exit now, left gr num %d", s.sessionToken(), grNum)
-		s.stop()
-		if err != nil {
-			log.Errorf("%s, [session.handlePackage] error:%+v", s.sessionToken(), perrors.WithStack(err))
-			if s != nil && s.listener != nil {
-				s.invokeEventCallback("OnError", func() { s.listener.OnError(s, err) })
-			}
-		}
-		if s.listener != nil {
-			s.invokeEventCallback("OnClose", func() { s.listener.OnClose(s) })
-		}
+		s.shutdown(err)
 	}()
 
 	if _, ok := s.Connection.(*gettyTCPConn); ok {

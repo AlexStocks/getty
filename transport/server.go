@@ -416,6 +416,9 @@ func (s *server) invokeInitCallback(f func() error) error {
 // initSession configures and starts a TCP/UDP session, cleaning up the session
 // if initialization fails before run. The caller also closes the connection on
 // error. Once run starts, its lifecycle handles OnOpen failure and shutdown.
+// A heartbeat that run could not start is returned as an error too (#189): the
+// session is already closed and finishes on its own goroutine, but the event
+// loop must see the failed start (the UDP endpoint has lost its only socket).
 func (s *server) initSession(newSession NewSessionCallback, ss Session) error {
 	candidate := ss.(*session)
 	if !candidate.beginStartup() {
@@ -438,8 +441,7 @@ func (s *server) initSession(newSession NewSessionCallback, ss Session) error {
 		candidate.gc()
 		return err
 	}
-	candidate.run()
-	return nil
+	return candidate.run()
 }
 
 // startEventLoop registers one event loop goroutine. RunEventLoop publishes the
@@ -607,7 +609,11 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 	if ss.(*session).maxMsgLen > 0 {
 		conn.SetReadLimit(int64(ss.(*session).maxMsgLen))
 	}
-	ss.(*session).run()
+	// A failed start has already closed the session; it releases the
+	// connection on its own goroutine.
+	if err = ss.(*session).run(); err != nil {
+		log.Warnf("server{%s} failed to start websocket session: %v", s.server.addr, err)
+	}
 }
 
 // runWSEventLoop serve websocket client request
