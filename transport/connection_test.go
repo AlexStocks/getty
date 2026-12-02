@@ -20,10 +20,13 @@ package getty
 import (
 	"bytes"
 	"compress/flate"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -531,6 +534,107 @@ func TestCodecSendStalledPeerBreaksStream(t *testing.T) {
 				t.Fatalf("Send after break blocked for %s, want an immediate failure", elapsed)
 			}
 		})
+	}
+}
+
+type codecWriteTimeoutConn struct {
+	net.Conn
+	injectTimeout   bool
+	waitForDeadline bool
+	deadline        time.Time
+	polls           int
+	writes          int
+}
+
+func (c *codecWriteTimeoutConn) SetWriteDeadline(deadline time.Time) error {
+	if c.injectTimeout {
+		c.polls++
+		if c.polls > 1 {
+			return errors.New("unexpected second write deadline")
+		}
+		c.deadline = deadline
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *codecWriteTimeoutConn) Write(payload []byte) (int, error) {
+	if !c.injectTimeout {
+		return c.Conn.Write(payload)
+	}
+	c.writes++
+	if c.waitForDeadline {
+		time.Sleep(time.Until(c.deadline))
+	}
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestCodecSendTLSWriteTimeout(t *testing.T) {
+	ca := newTestCertificateAuthority(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	clientConfig := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"}
+	serverConfig := &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "server", true)}}
+
+	for _, test := range []struct {
+		name     string
+		compress CompressType
+	}{
+		{"none", CompressNone},
+		{"zip", CompressZip},
+		{"best-speed", CompressBestSpeed},
+		{"best-compression", CompressBestCompression},
+		{"huffman", CompressHuffman},
+		{"snappy", CompressSnappy},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, peer := net.Pipe()
+			defer raw.Close()
+			defer peer.Close()
+			injected := &codecWriteTimeoutConn{Conn: raw, waitForDeadline: true}
+			client := tls.Client(injected, clientConfig)
+			server := tls.Server(peer, serverConfig)
+			handshake := make(chan error, 1)
+			go func() { handshake <- server.HandshakeContext(t.Context()) }()
+			if err := client.HandshakeContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-handshake; err != nil {
+				t.Fatal(err)
+			}
+
+			conn := newGettyTCPConn(client)
+			conn.SetWriteTimeout(time.Millisecond)
+			conn.SetCompressType(test.compress)
+			conn.codecStallTimeout = 0
+			injected.injectTimeout = true
+			_, err := conn.Send([]byte("payload"))
+			assertCodecStreamBroken(t, err)
+			_, err = conn.Send([][]byte{[]byte("next")})
+			assertCodecStreamBroken(t, err)
+			_, err = conn.recv(make([]byte, 1))
+			assertCodecStreamBroken(t, err)
+			if injected.polls != 1 || injected.writes != 1 {
+				t.Fatalf("deadlines = %d, writes = %d, want one of each", injected.polls, injected.writes)
+			}
+			if err := raw.SetDeadline(time.Now()); !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("underlying connection after timeout: got %v, want closed pipe", err)
+			}
+		})
+	}
+}
+
+func TestCodecSendTimeoutBeforeWriteDeadline(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer raw.Close()
+	defer peer.Close()
+	injected := &codecWriteTimeoutConn{Conn: raw, injectTimeout: true}
+	conn := newGettyTCPConn(injected)
+	conn.SetCompressType(CompressZip)
+	conn.SetWriteTimeout(time.Hour)
+	_, err := conn.Send([]byte("payload"))
+	assertCodecStreamBroken(t, err)
+	if injected.polls != 1 {
+		t.Fatalf("deadlines = %d, want 1", injected.polls)
 	}
 }
 
