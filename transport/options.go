@@ -18,6 +18,10 @@
 package getty
 
 import (
+	"time"
+)
+
+import (
 	gxsync "github.com/dubbogo/gost/sync"
 )
 
@@ -26,8 +30,9 @@ type ServerOption func(*ServerOptions)
 type ServerOptions struct {
 	addr string
 	// tls
-	sslEnabled       bool
-	tlsConfigBuilder TlsConfigBuilder
+	sslEnabled          bool
+	tlsConfigBuilder    TlsConfigBuilder
+	tlsHandshakeTimeout time.Duration
 	// websocket
 	path       string
 	cert       string
@@ -41,6 +46,17 @@ type ServerOptions struct {
 func WithLocalAddress(addr string) ServerOption {
 	return func(o *ServerOptions) {
 		o.addr = addr
+	}
+}
+
+// WithServerTlsHandshakeTimeout sets the deadline for the TLS handshake of a
+// connection accepted by a tcp server. Only positive values are used; the
+// default is defaultTLSHandshakeTimeout (3 seconds).
+func WithServerTlsHandshakeTimeout(timeout time.Duration) ServerOption {
+	return func(o *ServerOptions) {
+		if timeout > 0 {
+			o.tlsHandshakeTimeout = timeout
+		}
 	}
 }
 

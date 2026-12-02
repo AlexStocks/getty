@@ -445,6 +445,15 @@ needs to wait for loop termination. Do not wait inside the callback for that
 second call to complete. Errors and panics in either initialization callback do
 not keep the server in this early-return mode.
 
+Each accepted TCP connection completes its TLS handshake and its initialization
+on its own goroutine, not on the accept goroutine. A TLS client that finishes the
+TCP handshake and then sends no ClientHello is disconnected when
+`WithServerTlsHandshakeTimeout` expires (3 seconds by default) instead of holding
+up new connections, and a slow `OnOpen` does not stop other clients from being
+accepted. `Server.Close()` cancels a handshake that is still in progress.
+`NewSessionCallback` and `OnOpen` for different connections may therefore run
+concurrently; guard shared state.
+
 WS/WSS callbacks run in HTTP handler goroutines outside the server's event-loop
 wait group, so they retain the normal event-loop wait. This wait does not include
 the upgraded (hijacked) websocket connections or their handlers; applications
@@ -494,6 +503,7 @@ Getty uses functional options pattern to configure servers and clients, providin
 **TLS Configuration**
 - **`WithServerSslEnabled(sslEnabled bool)`**: Enable/disable SSL
 - **`WithServerTlsConfigBuilder(builder TlsConfigBuilder)`**: Set TLS config builder
+- **`WithServerTlsHandshakeTimeout(timeout time.Duration)`**: Set the deadline for the TLS handshake of an accepted TCP connection, 3 seconds by default. Only positive values are used. The handshake runs before `NewSessionCallback` and `OnOpen`.
 
 #### Client Options
 

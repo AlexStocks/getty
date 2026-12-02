@@ -19,6 +19,7 @@ package getty
 
 import (
 	"testing"
+	"time"
 )
 
 import (
@@ -43,6 +44,17 @@ func TestClientOptions(t *testing.T) {
 	assert.NotNil(t, clt.reconnectInterval)
 	assert.NotNil(t, clt.cert)
 	assert.Equal(t, clt.number, 1)
+}
+
+func TestServerTLSHandshakeTimeoutOption(t *testing.T) {
+	assert.Equal(t, defaultTLSHandshakeTimeout, newServer(TCP_SERVER).tlsHandshakeTimeout)
+
+	srv := newServer(TCP_SERVER,
+		WithServerTlsHandshakeTimeout(time.Second),
+		WithServerTlsHandshakeTimeout(0),
+		WithServerTlsHandshakeTimeout(-time.Second),
+	)
+	assert.Equal(t, time.Second, srv.tlsHandshakeTimeout)
 }
 
 func TestServerOptions(t *testing.T) {

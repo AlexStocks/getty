@@ -442,6 +442,13 @@ goroutine 结束。
 `Close()`。不要在回调内等待第二次调用完成。初始化回调返回错误或发生 panic
 后，也会撤销初始化活动登记，不会一直保持提前返回模式。
 
+每个被接受的 TCP 连接都在自己的 goroutine 中完成 TLS 握手和初始化，而不是在
+accept goroutine 上。已建立 TCP 连接但不发 ClientHello 的 TLS 客户端会在
+`WithServerTlsHandshakeTimeout`（默认 3 秒）到期时被断开，不会阻塞新连接；
+缓慢的 `OnOpen` 也不会阻止其他客户端被接受。`Server.Close()` 会取消仍在进行
+的握手。因此不同连接的 `NewSessionCallback` 和 `OnOpen` 可能并发执行，共享
+状态需要自行同步。
+
 WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，
 保留原有的事件循环等待行为。该等待不包含升级后已被接管（hijacked）的
 WebSocket 连接及其 handler；应用仍需按需关闭已建立的会话。
@@ -490,6 +497,7 @@ Getty 使用函数式选项模式来配置服务器和客户端，提供了灵�
 **TLS 配置**
 - **`WithServerSslEnabled(sslEnabled bool)`**: 启用/禁用 SSL
 - **`WithServerTlsConfigBuilder(builder TlsConfigBuilder)`**: 设置 TLS 配置构建器
+- **`WithServerTlsHandshakeTimeout(timeout time.Duration)`**: 设置被接受的 TCP 连接完成 TLS 握手的时限，默认 3 秒，仅接受正值。握手在 `NewSessionCallback` 和 `OnOpen` 之前完成。
 
 #### Client Options 客户端选项
 
