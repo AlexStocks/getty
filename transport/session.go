@@ -210,6 +210,12 @@ func (l *sessionLifecycle) close() {
 	l.lock.Unlock()
 }
 
+func (l *sessionLifecycle) isClosed() bool {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return l.closed
+}
+
 func (l *sessionLifecycle) wait() {
 	l.wg.Wait()
 }
@@ -956,6 +962,14 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	if ctx == nil || ctx.session == nil || ctx.lifecycle == nil {
 		return ErrSessionClosed
 	}
+	// #189: the wheel re-arms a TimerLoop node for as long as this returns nil,
+	// and since gost v1.15.1 Timer.Stop silently drops its delete when the
+	// wheel's action queue is full. Report a closed lifecycle here, on the
+	// wheel goroutine, so the wheel removes the node itself within one period.
+	// The check inside f cannot do this: f may run later on a task pool.
+	if ctx.lifecycle.isClosed() {
+		return ErrSessionClosed
+	}
 	ss := ctx.session
 
 	f := func() {
@@ -1052,9 +1066,57 @@ func (s *session) beginStartup() bool {
 	return true
 }
 
+// heartbeatRetryDelays bounds how long run waits for room in the timer wheel's
+// action queue. Since gost v1.15.1, AddTimer refuses instead of blocking while
+// that queue is momentarily full (#189). The queue drains continuously, so a
+// short backoff normally gets through without stalling the accept or connect
+// goroutine that calls run for long (about 21ms at most).
+var heartbeatRetryDelays = [...]time.Duration{time.Millisecond, 4 * time.Millisecond, 16 * time.Millisecond}
+
+// startHeartbeat installs the heartbeat timer on wheel unless the session is
+// already closed. It retries a refused AddTimer a few times and returns the
+// last error if the wheel still has no room or has been stopped.
+func (s *session) startHeartbeat(wheel *gxtime.TimerWheel) error {
+	for attempt := 0; ; attempt++ {
+		s.lock.Lock()
+		// #129: OnOpen may have closed the session (directly, or from a goroutine
+		// it handed the session to), in which case stop() already ran
+		// stopHeartbeat() while heartbeatTimer was still nil. A TimerLoop
+		// installed afterwards would never be stopped, so the wheel would keep
+		// a heartbeatContext (and the whole session) alive. Testing s.done under
+		// the same lock stopHeartbeat() takes makes the test and the install
+		// atomic with respect to stop(). The lock is dropped between attempts.
+		if s.closedLocked() {
+			s.lock.Unlock()
+			return nil
+		}
+		timer, err := wheel.AddTimer(
+			heartbeat,
+			gxtime.TimerLoop,
+			s.period,
+			&heartbeatContext{session: s, lifecycle: s.lifecycle},
+		)
+		if err == nil {
+			s.heartbeatTimer = timer
+		}
+		s.lock.Unlock()
+
+		if err == nil || perrors.Is(err, gxtime.ErrTimeChannelClosed) || attempt == len(heartbeatRetryDelays) {
+			return err
+		}
+		time.Sleep(heartbeatRetryDelays[attempt])
+	}
+}
+
 // run opens the session and starts its heartbeat and read loop. Startup itself
 // is tracked so reset requests from OnOpen wait for initialization to unwind.
 func (s *session) run() {
+	s.runWithTimerWheel(defaultTimerWheel)
+}
+
+// runWithTimerWheel is run with the heartbeat wheel passed in, so tests can
+// use a wheel that refuses timers without touching defaultTimerWheel.
+func (s *session) runWithTimerWheel(wheel *gxtime.TimerWheel) {
 	if !s.beginStartup() {
 		return
 	}
@@ -1080,33 +1142,18 @@ func (s *session) run() {
 		return
 	}
 
-	s.lock.Lock()
-	// #129: OnOpen may have closed the session (directly, or from a goroutine it
-	// handed the session to), in which case stop() already ran stopHeartbeat()
-	// while heartbeatTimer was still nil. A TimerLoop installed afterwards can
-	// never be stopped — stop()'s repeat callers do not re-run the once body —
-	// so the wheel would keep a heartbeatContext (and the whole session) alive
-	// forever. Testing s.done under the same lock stopHeartbeat() takes makes
-	// the test and the install atomic with respect to stop().
-	lifecycle := s.lifecycle
-	var (
-		timer *gxtime.Timer
-		err   error
-	)
-	if !s.closedLocked() {
-		timer, err = defaultTimerWheel.AddTimer(
-			heartbeat,
-			gxtime.TimerLoop,
-			s.period,
-			&heartbeatContext{session: s, lifecycle: lifecycle},
-		)
-		if err == nil {
-			s.heartbeatTimer = timer
-		}
-	}
-	s.lock.Unlock()
-	if err != nil {
-		panic(fmt.Sprintf("failed to add session %s to defaultTimerWheel err:%v", s.Stat(), err))
+	if err := s.startHeartbeat(wheel); err != nil {
+		// #189: this runs on the accept or connect goroutine, where a panic
+		// kills the process. OnOpen has already succeeded, so end the session
+		// the way handlePackage does after a read error: stop, OnError,
+		// OnClose, gc. No read loop is started.
+		err = perrors.WithMessage(err, "failed to add heartbeat timer")
+		log.Errorf("[session.run] session %s: %v, closing it", s.Stat(), err)
+		s.Close()
+		s.invokeEventCallback("OnError", func() { s.listener.OnError(s, err) })
+		s.invokeEventCallback("OnClose", func() { s.listener.OnClose(s) })
+		s.gc()
+		return
 	}
 
 	s.grNum.Add(1)
@@ -1512,6 +1559,9 @@ func (s *session) stopHeartbeat() *sessionLifecycle {
 	s.lock.Unlock()
 
 	if timer != nil {
+		// Stop drops its delete when the wheel's action queue is full and does
+		// not report it (#189). That is fine: heartbeat sees the lifecycle
+		// closed below and the wheel removes the node at its next firing.
 		timer.Stop()
 	}
 	if lifecycle != nil {
