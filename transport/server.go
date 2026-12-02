@@ -365,6 +365,13 @@ func callNewSession(cb NewSessionCallback, ss Session) (err error) {
 	return cb(ss)
 }
 
+// acceptedConnError marks a failure after Accept succeeded. The accept loop must
+// not apply listener-error backoff to these single-connection failures.
+type acceptedConnError struct{ err error }
+
+func (e *acceptedConnError) Error() string { return e.err.Error() }
+func (e *acceptedConnError) Unwrap() error { return e.err }
+
 // accept accepts a connection, configures its session and runs session startup.
 // If initialization fails before run, it closes the accepted connection.
 // Session startup handles OnOpen failure and shutdown through its own lifecycle.
@@ -380,14 +387,19 @@ func (s *server) accept(newSession NewSessionCallback) (Session, error) {
 		// caller just keeps accepting. The client side already closes before it
 		// reports errSelfConnect.
 		_ = conn.Close()
-		return nil, perrors.WithStack(errSelfConnect)
+		return nil, &acceptedConnError{err: errSelfConnect}
 	}
 
 	ss := newTCPSession(conn, s)
 	err = s.initSession(newSession, ss)
 	if err != nil {
 		_ = conn.Close()
-		return nil, perrors.WithStack(err)
+		if !errors.Is(err, errServerClosed) {
+			// A callback rejection is local to this connection. Keep it to one
+			// line without a stack, rather than treating it as an Accept failure.
+			log.Infof("server{%s} rejected connection from %v: %v", s.addr, conn.RemoteAddr(), err)
+		}
+		return nil, &acceptedConnError{err: err}
 	}
 
 	return ss, nil
@@ -490,8 +502,15 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 			}
 			_, err = s.accept(newSession)
 			if err != nil {
-				if perrors.Cause(err) == errServerClosed {
+				if errors.Is(err, errServerClosed) {
 					return
+				}
+				var acceptedErr *acceptedConnError
+				if errors.As(err, &acceptedErr) {
+					// The listener is healthy; only this connection failed. Do not
+					// let callback rejections throttle later clients (#192).
+					delay = 0
+					continue
 				}
 				//	Accept timeouts (per https://github.com/golang/go/issues/45729,
 				//  Timeout() captures the retryable subset of the old Temporary()) are
