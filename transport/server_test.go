@@ -38,6 +38,8 @@ import (
 
 import (
 	"github.com/stretchr/testify/assert"
+
+	logutil "github.com/AlexStocks/getty/util"
 )
 
 type listenerTLSConfigBuilder struct {
@@ -657,6 +659,45 @@ func TestAcceptClosesSelfConnect(t *testing.T) {
 	}
 	if !conn.closed {
 		t.Fatal("accept() left the self-connect connection open: the fd is leaked")
+	}
+}
+
+func TestAcceptSessionPanicLogSummary(t *testing.T) {
+	capture := &logLineRecorder{}
+	previousLogger := logutil.GetLogger()
+	logutil.SetLogger(capture)
+	defer logutil.SetLogger(previousLogger)
+
+	local, remote := net.Pipe()
+	defer func() { _ = local.Close() }()
+	defer func() { _ = remote.Close() }()
+	srv := newServer(TCP_SERVER)
+	srv.streamListener = &singleAcceptListener{conn: &startupDistinctAddrConn{Conn: local}}
+
+	_, err := srv.accept(func(Session) error { panic("callback panic") })
+	if err == nil {
+		t.Fatal("accept() lost the callback panic")
+	}
+
+	var summary, diagnostic string
+	for _, line := range capture.snapshot() {
+		if !strings.Contains(line, "rejected connection") {
+			continue
+		}
+		if strings.Contains(line, "goroutine") {
+			diagnostic = line
+			continue
+		}
+		summary = line
+	}
+	if summary == "" || !strings.Contains(summary, "callback panic") {
+		t.Fatalf("missing one-line rejection summary: %q", summary)
+	}
+	if strings.Contains(summary, "\n") {
+		t.Fatalf("rejection summary contains multiple lines: %q", summary)
+	}
+	if diagnostic == "" || !strings.Contains(diagnostic, "callback panic") {
+		t.Fatalf("missing separate panic diagnostic: %q", diagnostic)
 	}
 }
 

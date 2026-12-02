@@ -395,9 +395,15 @@ func (s *server) accept(newSession NewSessionCallback) (Session, error) {
 	if err != nil {
 		_ = conn.Close()
 		if !errors.Is(err, errServerClosed) {
-			// A callback rejection is local to this connection. Keep it to one
-			// line without a stack, rather than treating it as an Accept failure.
-			log.Infof("server{%s} rejected connection from %v: %v", s.addr, conn.RemoteAddr(), err)
+			// A callback rejection is local to this connection. Keep Info to one
+			// line without a stack; retain multi-line diagnostics separately at
+			// Debug for callback panics.
+			message := err.Error()
+			if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
+				log.Debugf("server{%s} rejected connection from %v: %v", s.addr, conn.RemoteAddr(), err)
+				message = message[:lineEnd]
+			}
+			log.Infof("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
 		}
 		return nil, &acceptedConnError{err: err}
 	}
