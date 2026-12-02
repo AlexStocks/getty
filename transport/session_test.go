@@ -211,6 +211,151 @@ func TestHandleUDPPackageUsesConfiguredReadBuffer(t *testing.T) {
 	}
 }
 
+type udpBufferResizeReader struct {
+	dataLengths chan<- int
+	resume      <-chan struct{}
+	calls       int
+}
+
+func (r *udpBufferResizeReader) Read(_ Session, data []byte) (any, int, error) {
+	r.calls++
+	r.dataLengths <- len(data)
+	if r.calls == 1 {
+		<-r.resume
+	}
+	return nil, 0, errTestReadFailure
+}
+
+func TestHandleUDPPackageResizesReadBufferAfterLimitChange(t *testing.T) {
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	sender, err := net.DialUDP("udp", nil, listener.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+
+	dataLengths := make(chan int, 2)
+	resume := make(chan struct{}, 1)
+	defer close(resume)
+	ss := newUDPSession(listener, newServer(UDP_ENDPOINT)).(*session)
+	ss.SetMaxMsgLen(8)
+	ss.SetReader(&udpBufferResizeReader{dataLengths: dataLengths, resume: resume})
+
+	handlerDone := make(chan error, 1)
+	go func() { handlerDone <- ss.handleUDPPackage() }()
+	defer func() {
+		_ = listener.Close()
+		select {
+		case <-handlerDone:
+		case <-time.After(time.Second):
+			t.Error("handleUDPPackage did not return after closing the UDP listener")
+		}
+	}()
+
+	if _, err := sender.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-dataLengths:
+		if got != 1 {
+			t.Fatalf("first Reader data length = %d, want 1", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Reader did not receive the first UDP datagram")
+	}
+
+	ss.SetMaxMsgLen(1000)
+	resume <- struct{}{}
+	if _, err := sender.Write(bytes.Repeat([]byte{1}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-dataLengths:
+		if got != 100 {
+			t.Fatalf("Reader data length after limit change = %d, want 100", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Reader did not receive the second UDP datagram")
+	}
+}
+
+type udpLimitRaceReader struct {
+	dataLengths chan<- int
+}
+
+func (r udpLimitRaceReader) Read(_ Session, data []byte) (any, int, error) {
+	r.dataLengths <- len(data)
+	return nil, 0, nil
+}
+
+// Run with -race to check that UDP reads and SetMaxMsgLen use the same lock.
+func TestHandleUDPPackageConcurrentLimitUpdate(t *testing.T) {
+	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	sender, err := net.DialUDP("udp", nil, listener.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+
+	dataLengths := make(chan int)
+	ss := newUDPSession(listener, newServer(UDP_ENDPOINT)).(*session)
+	ss.SetMaxMsgLen(1024)
+	ss.SetReader(udpLimitRaceReader{dataLengths: dataLengths})
+
+	handlerDone := make(chan error, 1)
+	go func() { handlerDone <- ss.handleUDPPackage() }()
+	defer func() {
+		_ = listener.Close()
+		select {
+		case <-handlerDone:
+		case <-time.After(time.Second):
+			t.Error("handleUDPPackage did not return after closing the UDP listener")
+		}
+	}()
+
+	stop := make(chan struct{})
+	setterDone := make(chan struct{})
+	go func() {
+		defer close(setterDone)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				ss.SetMaxMsgLen(1024 + i%2)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-setterDone
+	}()
+
+	for range 50 {
+		if _, err := sender.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-dataLengths:
+			if got != 1 {
+				t.Fatalf("Reader data length = %d, want 1", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Reader did not receive the UDP datagram")
+		}
+	}
+}
+
 type errorReader struct{}
 
 func (errorReader) Read(Session, []byte) (any, int, error) {
