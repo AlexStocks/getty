@@ -542,7 +542,12 @@ func (s *server) runUDPEventLoop(newSession NewSessionCallback) {
 			// error. The TCP accept path logs and keeps serving; do the same.
 			// Close callbacks may reset ss concurrently; do not dump its fields.
 			log.Errorf("server{%s}.newSession() = err {%s}", s.addr, perrors.WithStack(err))
+			// The UDP endpoint serves every peer over this single packet listener;
+			// once it is closed nothing can be served anymore. Mark the server
+			// closed, otherwise IsClosed() keeps reporting false and callers waiting
+			// on it (or expecting Close to have run) never observe the shutdown.
 			_ = conn.Close()
+			s.stop()
 			return
 		}
 	}()
