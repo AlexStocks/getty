@@ -920,3 +920,40 @@ func TestEventLoopRegistrationIsAtomicWithClose(t *testing.T) {
 		t.Fatal("startEventLoop registered an event loop on a closed server")
 	}
 }
+
+// errTestUDPCallbackFailure simulates a user NewSessionCallback rejecting the
+// UDP session during initialization.
+var errTestUDPCallbackFailure = errors.New("test UDP newSession failure")
+
+// TestUDPServerInitFailureStopsServer verifies that a UDP server whose only
+// session fails to initialize does not leave the endpoint half-dead: the
+// packet listener is closed and IsClosed() reports the shutdown, instead of
+// staying false on a socket that can never serve again.
+func TestUDPServerInitFailureStopsServer(t *testing.T) {
+	server := newServer(UDP_ENDPOINT, WithLocalAddress("127.0.0.1:0"))
+	server.RunEventLoop(func(Session) error { return errTestUDPCallbackFailure })
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !server.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !server.IsClosed() {
+		t.Fatal("UDP init failure left IsClosed() false on a server with a closed listener")
+	}
+	if _, _, err := server.PacketConn().ReadFrom(make([]byte, 1)); err == nil {
+		t.Fatal("packet listener still readable after init failure")
+	}
+
+	// Close() after the failure path already stopped the server must be
+	// idempotent and must not hang on the exited event loop goroutine.
+	done := make(chan struct{})
+	go func() {
+		server.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() hung after UDP init failure")
+	}
+}
