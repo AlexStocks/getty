@@ -14,6 +14,33 @@
 ## develop history ##
 ---
 
+- 2026/12/02
+    > Improvement
+    * tcp client: a peer close (FIN) or reset now restores the connection. Reconnect
+      attempts are paced against the last successful connect time (default 300 ms)
+      instead of spinning on error, the wait is interrupted by client close so shutdown
+      never triggers a reconnect storm, and an EOF no longer permanently disables
+      reconnection for the server address.
+    * wss server: certificate-loading panics are recovered on the caller's goroutine and
+      fail construction instead of crashing the process, and certificates are no longer
+      loaded after the server has been closed.
+    * session: interrupted session initialization cleans the session up instead of
+      leaving it registered, server close callbacks cannot run twice, and TCP/UDP/WS
+      linger rounds up so cleanup waits at least the configured linger.
+    * deps: golang.org/x/net bumped to v0.63.0, clearing the reachable http2 advisories
+      GO-2026-6617, GO-2026-6612, GO-2026-6611 and GO-2026-6603 plus the html advisories
+      GO-2026-6866 and GO-2026-6860; dubbogo/gost bumped to 1.15.1; the go directive
+      moves to 1.26.0 as required by x/net.
+    > Bug Fix
+    * websocket client: outbound mask randomness is restored by pinning
+      gorilla/websocket to a revision containing the GO-2026-6278 fix.
+    * wss server: the built TLS config no longer sets InsecureSkipVerify.
+    * udp server: a NewSessionCallback failure now marks the server closed, so
+      IsClosed() no longer reports false on an endpoint whose only packet listener is
+      already closed.
+    * ci: bump setup-go to 7.1.0, upload-artifact to 7.0.2 and the skywalking-eyes
+      header check.
+
 - 2026/10/22
     > Breaking
     * ws/wss writes keep message boundaries: WriteBytes sends one whole payload as one
