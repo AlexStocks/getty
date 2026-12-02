@@ -445,10 +445,9 @@ needs to wait for loop termination. Do not wait inside the callback for that
 second call to complete. Errors and panics in either initialization callback do
 not keep the server in this early-return mode.
 
-WS/WSS callbacks run in HTTP handler goroutines outside the server's event-loop
-wait group, so they retain the normal event-loop wait. This wait does not include
-the upgraded (hijacked) websocket connections or their handlers; applications
-remain responsible for closing established sessions as needed.
+For WS/WSS, `Server.Close()` gives HTTP requests one second to finish, then
+force-closes any remaining HTTP connections. It also closes upgraded WebSocket
+connections before returning. Session callbacks may finish asynchronously.
 
 #### Event Loop
 
@@ -487,9 +486,15 @@ Getty uses functional options pattern to configure servers and clients, providin
 
 **WebSocket Configuration**
 - **`WithWebsocketServerPath(path string)`**: Set WebSocket request path
+- `WithWebsocketServerReadHeaderTimeout(d)` limits HTTP header reads and the WSS TLS handshake (default 5 seconds).
+- `WithWebsocketServerIdleTimeout(d)` limits the wait for the next HTTP keep-alive request (default 1 minute).
+- `WithWebsocketServerHandshakeTimeout(d)` limits the time to write the WebSocket upgrade response (default 5 seconds).
 - **`WithWebsocketServerCert(cert string)`**: Set server certificate file
 - **`WithWebsocketServerPrivateKey(key string)`**: Set server private key file
 - **`WithWebsocketServerRootCert(cert string)`**: Set root certificate file
+
+The timeout options accept positive `time.Duration` values. Established WebSocket
+sessions use their own read and write timeouts.
 
 **TLS Configuration**
 - **`WithServerSslEnabled(sslEnabled bool)`**: Enable/disable SSL

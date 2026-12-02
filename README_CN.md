@@ -442,9 +442,8 @@ goroutine 结束。
 `Close()`。不要在回调内等待第二次调用完成。初始化回调返回错误或发生 panic
 后，也会撤销初始化活动登记，不会一直保持提前返回模式。
 
-WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，
-保留原有的事件循环等待行为。该等待不包含升级后已被接管（hijacked）的
-WebSocket 连接及其 handler；应用仍需按需关闭已建立的会话。
+对于 WS/WSS，`Server.Close()` 给 HTTP 请求一秒钟完成处理，随后强制关闭剩余的
+HTTP 连接。它也会在返回前关闭已升级的 WebSocket 连接。会话回调可以异步完成。
 
 #### 事件循环
 
@@ -483,9 +482,14 @@ Getty 使用函数式选项模式来配置服务器和客户端，提供了灵�
 
 **WebSocket 配置**
 - **`WithWebsocketServerPath(path string)`**: 设置 WebSocket 请求路径
+- `WithWebsocketServerReadHeaderTimeout(d)` 限制读取 HTTP 请求头和完成 WSS TLS 握手的时间，默认 5 秒。
+- `WithWebsocketServerIdleTimeout(d)` 限制 HTTP 长连接等待下一次请求的时间，默认 1 分钟。
+- `WithWebsocketServerHandshakeTimeout(d)` 限制写入 WebSocket 升级响应的时间，默认 5 秒。
 - **`WithWebsocketServerCert(cert string)`**: 设置服务器证书文件
 - **`WithWebsocketServerPrivateKey(key string)`**: 设置服务器私钥文件
 - **`WithWebsocketServerRootCert(cert string)`**: 设置根证书文件
+
+超时选项接受正数 `time.Duration`。升级成功后，WebSocket 会话使用自身的读写超时。
 
 **TLS 配置**
 - **`WithServerSslEnabled(sslEnabled bool)`**: 启用/禁用 SSL

@@ -1105,6 +1105,7 @@ type gettyWSConn struct {
 	// must not race with in-flight writers.
 	streamStarted uatomic.Bool
 	conn          *websocket.Conn
+	server        *server
 }
 
 // create websocket connection
@@ -1271,6 +1272,9 @@ func (w *gettyWSConn) CloseConn(waitSec int) {
 	}
 	if err := w.conn.Close(); err != nil {
 		log.Warnf("failed to close websocket conn: %+v", err)
+	}
+	if w.server != nil {
+		w.server.forgetWSConn(conn)
 	}
 }
 

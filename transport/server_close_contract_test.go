@@ -197,6 +197,10 @@ func TestServerCloseStartupTransports(t *testing.T) {
 		t.Fatal("initialization was not held open during Close")
 	default:
 	}
+	if ws != nil {
+		defer ws.Close()
+		assertPeerClosed(t, ws.UnderlyingConn(), "Server.Close during WebSocket initialization")
+	}
 	close(release)
 	waitForReset(t, exited)
 	loopsDone := make(chan struct{})
@@ -230,10 +234,7 @@ func TestServerCloseStartupTransports(t *testing.T) {
 			ss.lifecycle.wait()
 		}
 	} else {
-		// Upgraded websocket connections are hijacked HTTP connections. Close
-		// waits for Serve, not for these handlers or established sessions.
 		waitForReset(t, opened)
-		_ = ws.Close()
 		waitForReset(t, closed)
 		ss.grWG.Wait()
 		ss.lifecycle.wait()
