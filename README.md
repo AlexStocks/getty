@@ -454,8 +454,9 @@ TCP handshake and then sends no ClientHello is disconnected when
 `WithServerTlsHandshakeTimeout` expires (3 seconds by default) instead of holding
 up new connections, and a slow `OnOpen` does not stop other clients from being
 accepted. `Server.Close()` cancels a handshake that is still in progress and
-returns without waiting for it; call `Close()` again afterwards to wait for
-cleanup.
+returns without waiting for it. Cancellation does not mean the handshake
+goroutine has exited, so wait for the handshake to finish before calling
+`Close()` again to wait for cleanup.
 `NewSessionCallback` and `OnOpen` for different connections may therefore run
 concurrently; guard shared state.
 

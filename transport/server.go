@@ -435,7 +435,7 @@ func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Ses
 		// may call Close, which must return instead of waiting for the handshake
 		// it is blocking. A handshake started from another goroutine is also
 		// interrupted by doneCtx, so the shortened wait does not delay shutdown.
-		if err := s.invokeInitCallback(func() error { return s.handshakeTLS(tlsConn) }); err != nil {
+		if err := s.invokeInitCallback(func() error { return s.handshakeSession(tlsConn) }); err != nil {
 			return nil, err
 		}
 	}
@@ -446,6 +446,24 @@ func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Ses
 	}
 
 	return ss, nil
+}
+
+// handshakeSession runs the TLS handshake and turns a panic from a TLS config
+// hook into a startup error. The hook runs synchronously on this goroutine, and
+// Go does not recover it. Before the handshake moved ahead of the session,
+// handlePackage's deferred recover contained such a panic; it must keep closing
+// one connection instead of terminating the process.
+func (s *server) handshakeSession(conn *tls.Conn) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			const size = 64 << 10
+			rBuf := make([]byte, size)
+			rBuf = rBuf[:runtime.Stack(rBuf, false)]
+			err = perrors.Errorf("[tlsHandshake] panic: err=%v\n%s", r, rBuf)
+		}
+	}()
+
+	return s.handshakeTLS(conn)
 }
 
 // handshakeTLS bounds a server-side TLS handshake and aborts it when the server

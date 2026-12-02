@@ -308,20 +308,82 @@ func TestServerCloseFromTLSConfigHook(t *testing.T) {
 		t.Fatal("Server.Close() from GetConfigForClient did not return")
 	}
 
-	// The handshake goroutine must still exit; a Close from outside the hook
-	// waits for it.
+	// The handshake goroutine must still exit; a Close from outside the hook can
+	// return before startup does while the hook is still active, so wait for the
+	// startup goroutine explicitly.
 	closed := make(chan struct{})
 	go func() {
 		srv.Close()
+		srv.wg.Wait()
 		close(closed)
 	}()
 	select {
 	case <-closed:
 	case <-time.After(3 * time.Second):
-		t.Fatal("Server.Close after the TLS config hook returned did not finish")
+		t.Fatal("startup did not exit after the TLS config hook returned")
 	}
 	if got := sessions.Load(); got != 0 {
 		t.Fatalf("NewSessionCallback ran %d times after the hook closed the server", got)
 	}
 	assertPeerClosed(t, raw, "Server.Close from the TLS config hook")
+}
+
+// TestTLSServerRecoversConfigHookPanic: a panic in a synchronous TLS config hook
+// used to be contained by handlePackage, which ran the handshake on master. Now
+// it runs during startup, so the accept path must turn the panic into an error
+// for that one connection instead of terminating the process.
+func TestTLSServerRecoversConfigHookPanic(t *testing.T) {
+	ca := newTestCertificateAuthority(t)
+	var calls atomic.Int32
+	config := &tls.Config{
+		Certificates: []tls.Certificate{ca.issue(t, "tls accept server", true)},
+		MinVersion:   tls.VersionTLS12,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			if calls.Add(1) == 1 {
+				panic("TLS config hook blew up")
+			}
+			return nil, nil
+		},
+	}
+	srv := newServer(TCP_SERVER,
+		WithLocalAddress("127.0.0.1:0"),
+		WithServerSslEnabled(true),
+		WithServerTlsConfigBuilder(&listenerTLSConfigBuilder{config: config}),
+	)
+	opened := make(chan struct{}, 1)
+	srv.RunEventLoop(func(ss Session) error {
+		ss.SetPkgHandler(wholeBufferReadWriter{})
+		ss.SetEventListener(&writeOnOpenListener{opened: opened})
+		return nil
+	})
+	defer srv.Close()
+	addr := srv.Listener().Addr().String()
+	clientConfig := &tls.Config{
+		InsecureSkipVerify: true,
+		Certificates:       []tls.Certificate{ca.issue(t, "tls accept client", false)},
+		MinVersion:         tls.VersionTLS12,
+	}
+
+	first, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Close() }()
+	_ = first.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := tls.Client(first, clientConfig).Handshake(); err == nil {
+		t.Fatal("the handshake succeeded although the config hook panicked")
+	}
+	assertPeerClosed(t, first, "a panic in GetConfigForClient")
+
+	// Only that connection was dropped; the accept loop keeps serving.
+	second, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, clientConfig)
+	if err != nil {
+		t.Fatalf("a config-hook panic stopped the accept loop: %v", err)
+	}
+	defer func() { _ = second.Close() }()
+	select {
+	case <-opened:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnOpen did not run for the connection after a config-hook panic")
+	}
 }

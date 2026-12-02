@@ -449,9 +449,9 @@ goroutine 结束（同步执行的 TLS 配置钩子，如 `GetConfigForClient`�
 accept goroutine 上。已建立 TCP 连接但不发 ClientHello 的 TLS 客户端会在
 `WithServerTlsHandshakeTimeout`（默认 3 秒）到期时被断开，不会阻塞新连接；
 缓慢的 `OnOpen` 也不会阻止其他客户端被接受。`Server.Close()` 会取消仍在进行
-的握手并立即返回，不等待它结束；需要等待清理时在之后再调用一次 `Close()`。
-因此不同连接的 `NewSessionCallback` 和 `OnOpen` 可能并发执行，共享
-状态需要自行同步。
+的握手并立即返回，不等待它结束；取消并不代表握手 goroutine 已经退出，需要
+等握手真正结束后再调用一次 `Close()`，才能等待清理。因此不同连接的
+`NewSessionCallback` 和 `OnOpen` 可能并发执行，共享状态需要自行同步。
 
 WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，
 保留原有的事件循环等待行为。该等待不包含升级后已被接管（hijacked）的
