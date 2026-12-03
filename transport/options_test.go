@@ -57,6 +57,20 @@ func TestServerTLSHandshakeTimeoutOption(t *testing.T) {
 	assert.Equal(t, time.Second, srv.tlsHandshakeTimeout)
 }
 
+func TestServerMaxConcurrentStartupsOption(t *testing.T) {
+	srv := newServer(TCP_SERVER)
+	assert.Equal(t, defaultMaxConcurrentStartups, srv.maxConcurrentStartups)
+	assert.Equal(t, defaultMaxConcurrentStartups, cap(srv.startupSem))
+
+	srv = newServer(TCP_SERVER,
+		WithServerMaxConcurrentStartups(8),
+		WithServerMaxConcurrentStartups(0),
+		WithServerMaxConcurrentStartups(-1),
+	)
+	assert.Equal(t, 8, srv.maxConcurrentStartups)
+	assert.Equal(t, 8, cap(srv.startupSem))
+}
+
 func TestServerOptions(t *testing.T) {
 	addr := "127.0.0.1:0"
 	path := "/test"

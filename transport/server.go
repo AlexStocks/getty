@@ -56,6 +56,10 @@ var (
 	serverID uatomic.Int32
 )
 
+// defaultMaxConcurrentStartups is the default number of accepted connections
+// a tcp server may be starting up at once.
+const defaultMaxConcurrentStartups = 1024
+
 // Server accepts connections and manages its registered event loops.
 // Close normally waits for those loops to exit, and for accepted connections
 // whose startup is still in progress. While any TCP/UDP session
@@ -68,7 +72,8 @@ var (
 // outside this wait group and retain the normal event-loop wait. Each accepted
 // TCP connection completes its TLS handshake and initialization on its own
 // goroutine, so a stalled client cannot hold up the next accept and
-// NewSessionCallback/OnOpen calls for different connections may run concurrently.
+// NewSessionCallback/OnOpen calls for different connections may run concurrently,
+// at most WithServerMaxConcurrentStartups of them at once.
 type Server interface {
 	EndPoint
 }
@@ -106,6 +111,10 @@ type server struct {
 	doneCtx    context.Context
 	doneCancel context.CancelFunc
 	wg         sync.WaitGroup
+	// startupSem bounds the accepted connections starting up at once: the accept
+	// loop takes a slot before Accept and serveAcceptedConn releases it when the
+	// startup ends. newServer sizes it from maxConcurrentStartups.
+	startupSem chan struct{}
 	// initializing counts active TCP/UDP initialization callbacks under lock.
 	initializing int
 }
@@ -124,8 +133,10 @@ func newServer(t EndPointType, opts ...ServerOption) *server {
 	}
 	s.doneCtx, s.doneCancel = context.WithCancel(context.Background())
 	s.tlsHandshakeTimeout = defaultTLSHandshakeTimeout
+	s.maxConcurrentStartups = defaultMaxConcurrentStartups
 
 	s.init(opts...)
+	s.startupSem = make(chan struct{}, s.maxConcurrentStartups)
 
 	if t != UDP_ENDPOINT && s.sslEnabled && s.tlsConfigBuilder == nil {
 		// #125: every endpoint whose listener goes through listenTCP - tcp, ws
@@ -481,12 +492,14 @@ func (s *server) handshakeTLS(conn *tls.Conn) error {
 // serveAcceptedConn runs a connection's startup on its own goroutine so the
 // accept loop keeps accepting. The goroutine is registered in s.wg: Close then
 // waits for startup that outlives an initialization callback, while doneCtx
-// aborts a handshake still in progress.
+// aborts a handshake still in progress. It takes over the startup slot the
+// accept loop acquired and releases it when the startup ends.
 func (s *server) serveAcceptedConn(newSession NewSessionCallback, conn net.Conn) {
 	s.lock.Lock()
 	if s.IsClosed() {
 		s.lock.Unlock()
 		_ = conn.Close()
+		s.releaseStartup()
 		return
 	}
 	// The accept loop itself is registered in s.wg, so this Add cannot race a
@@ -496,6 +509,7 @@ func (s *server) serveAcceptedConn(newSession NewSessionCallback, conn net.Conn)
 
 	go func() {
 		defer s.wg.Done()
+		defer s.releaseStartup()
 		if _, err := s.startSession(newSession, conn); err != nil {
 			_ = conn.Close()
 			// A shutdown that interrupted startup is not a client failure.
@@ -505,6 +519,25 @@ func (s *server) serveAcceptedConn(newSession NewSessionCallback, conn net.Conn)
 			log.Errorf("server{%s}.newSession() = err {%s}", s.addr, perrors.WithStack(err))
 		}
 	}()
+}
+
+// acquireStartup takes a startup slot before the next Accept, so the accept loop
+// stops accepting once maxConcurrentStartups connections are still starting
+// instead of giving each of them a goroutine and a descriptor. Connections
+// arriving meanwhile wait in the listener backlog. It reports false when the
+// server closes first.
+func (s *server) acquireStartup() bool {
+	select {
+	case s.startupSem <- struct{}{}:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+// releaseStartup gives a startup slot back to the accept loop.
+func (s *server) releaseStartup() {
+	<-s.startupSem
 }
 
 // invokeInitCallback tracks a callback on an event-loop goroutine, so it can
@@ -599,8 +632,15 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				case <-gxtime.After(delay):
 				}
 			}
+			// A startup holds a goroutine and a descriptor until its handshake
+			// finishes or times out, so a flood of silent clients would grow both
+			// without bound unless the loop stops accepting at the limit.
+			if !s.acquireStartup() {
+				return
+			}
 			conn, err := s.acceptConn()
 			if err != nil {
+				s.releaseStartup()
 				if perrors.Cause(err) == errServerClosed {
 					return
 				}

@@ -452,7 +452,10 @@ accept goroutine 上。已建立 TCP 连接但不发 ClientHello 的 TLS 客户�
 的握手并立即返回，不等待它结束。握手仍处于活动期时再次调用 `Close()` 同样
 不会等待；公共 API 不提供启动结束的通知，只有在启动结束之后调用 `Close()`
 才会等待清理。因此不同连接的
-`NewSessionCallback` 和 `OnOpen` 可能并发执行，共享状态需要自行同步。
+`NewSessionCallback` 和 `OnOpen` 可能并发执行，共享状态需要自行同步。同一时刻最多
+只有 `WithServerMaxConcurrentStartups`（默认 1024）个连接处于启动中；当这么多连接
+都还在握手或回调里时，accept 循环会暂停接受新连接直到其中一个完成，后续连接会留在
+listener backlog 中等待，而不是各自占用一个 goroutine 和一个文件描述符。
 
 WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，
 保留原有的事件循环等待行为。该等待不包含升级后已被接管（hijacked）的
@@ -503,6 +506,7 @@ Getty 使用函数式选项模式来配置服务器和客户端，提供了灵�
 - **`WithServerSslEnabled(sslEnabled bool)`**: 启用/禁用 SSL
 - **`WithServerTlsConfigBuilder(builder TlsConfigBuilder)`**: 设置 TLS 配置构建器
 - **`WithServerTlsHandshakeTimeout(timeout time.Duration)`**: 设置被接受的 TCP 连接完成 TLS 握手的时限，默认 3 秒，仅接受正值。握手在 `NewSessionCallback` 和 `OnOpen` 之前完成。
+- **`WithServerMaxConcurrentStartups(n int)`**: 设置 TCP 服务器同一时刻处于启动中（TLS 握手以及 `NewSessionCallback`、`OnOpen` 回调）的连接数上限，默认 1024。达到上限后 accept 循环暂停接受新连接，直到有连接完成启动。仅接受正值。
 
 #### Client Options 客户端选项
 

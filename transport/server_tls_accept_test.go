@@ -131,6 +131,76 @@ func TestTLSServerSilentClientDoesNotStallAccept(t *testing.T) {
 	assertPeerClosed(t, silent, "the TLS handshake deadline")
 }
 
+// countingListener counts the connections Accept handed out, so a test can tell
+// whether the accept loop kept accepting.
+type countingListener struct {
+	net.Listener
+
+	accepts atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.accepts.Add(1)
+	}
+	return conn, err
+}
+
+// TestTLSServerStartupLimitBoundsSilentClients: every accepted connection holds
+// a startup goroutine and a descriptor until its handshake finishes or times
+// out, so clients that never send ClientHello would grow both without bound. The
+// startup limit makes the accept loop stop accepting while that many are still
+// starting; the extra clients wait in the listener backlog instead.
+func TestTLSServerStartupLimitBoundsSilentClients(t *testing.T) {
+	const (
+		limit            = 2
+		handshakeTimeout = time.Second
+	)
+	ca := newTestCertificateAuthority(t)
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &countingListener{Listener: raw}
+	srv := newServer(TCP_SERVER, WithServerMaxConcurrentStartups(limit),
+		WithServerTlsHandshakeTimeout(handshakeTimeout))
+	srv.streamListener = tls.NewListener(listener, &tls.Config{
+		Certificates: []tls.Certificate{ca.issue(t, "tls accept server", true)},
+		MinVersion:   tls.VersionTLS12,
+	})
+	srv.runTCPEventLoop(func(ss Session) error {
+		ss.SetPkgHandler(wholeBufferReadWriter{})
+		return nil
+	})
+	defer srv.Close()
+	addr := raw.Addr().String()
+
+	silent := make([]net.Conn, limit+1)
+	for i := range silent {
+		silent[i] = dialSilentTCP(t, addr)
+	}
+	// The kernel completes every TCP handshake, but only @limit connections
+	// may be accepted while their silent handshakes hold the startup slots.
+	deadline := time.Now().Add(3 * time.Second)
+	for listener.accepts.Load() < limit && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(handshakeTimeout / 3)
+	if got := listener.accepts.Load(); got != limit {
+		t.Fatalf("accepts = %d while %d startups were still pending, want the limit %d", got, limit, limit)
+	}
+	// A handshake deadline frees a slot, and the waiting client is accepted
+	// only then; it meets the same deadline.
+	for listener.accepts.Load() <= limit && time.Now().Before(deadline.Add(3*time.Second)) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := listener.accepts.Load(); got != limit+1 {
+		t.Fatalf("accepts = %d after the handshakes timed out, want the waiting client accepted", got)
+	}
+	assertPeerClosed(t, silent[limit], "the TLS handshake deadline")
+}
+
 // handshakeReadListener reports when the TLS handshake first reads from an
 // accepted connection, so a test can wait until the handshake is really running.
 type handshakeReadListener struct {
