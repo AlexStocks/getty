@@ -443,7 +443,9 @@ goroutine 结束。
 后，也会撤销初始化活动登记，不会一直保持提前返回模式。
 
 对于 WS/WSS，`Server.Close()` 给 HTTP 请求一秒钟完成处理，随后强制关闭剩余的
-HTTP 连接。它也会在返回前关闭已升级的 WebSocket 连接。会话回调可以异步完成。
+HTTP 连接。已升级的 WebSocket 连接会在同一秒预算内尽力发送 Close 帧，随后直接关闭
+传输层（不写 TLS close_notify），因此停读的对端不会拖住 `Close()`。会话回调可以
+异步完成。
 
 #### 事件循环
 

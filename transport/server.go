@@ -94,7 +94,9 @@ type server struct {
 	lock           sync.RWMutex // for server
 	endPointType   EndPointType
 	server         *http.Server // for ws or wss server
-	wsConns        map[net.Conn]struct{}
+	// wsConns tracks every connection taken over by a WS/WSS handler: nil
+	// until the upgrade succeeds, then the upgraded connection.
+	wsConns map[net.Conn]*gettyWSConn
 	sync.Once
 	done chan struct{}
 	wg   sync.WaitGroup
@@ -118,7 +120,7 @@ func newServer(t EndPointType, opts ...ServerOption) *server {
 		s.readHeaderTimeout = 5 * time.Second
 		s.idleTimeout = time.Minute
 		s.handshakeTimeout = 5 * time.Second
-		s.wsConns = make(map[net.Conn]struct{})
+		s.wsConns = make(map[net.Conn]*gettyWSConn)
 	}
 
 	s.init(opts...)
@@ -203,9 +205,7 @@ func (s *server) stop() {
 			}
 			cancel()
 		}
-		for conn := range wsConns {
-			_ = conn.Close()
-		}
+		shutDownWSConns(wsConns)
 		if streamListener != nil {
 			_ = streamListener.Close()
 		}
@@ -213,6 +213,42 @@ func (s *server) stop() {
 			_ = pktListener.Close()
 		}
 	})
+}
+
+// shutDownWSConns hands upgraded connections a best-effort WebSocket Close
+// frame, then closes every transport. The frames are written concurrently
+// under one shared deadline, so a peer that stopped reading cannot spend the
+// budget for the other connections or stretch Server.Close() beyond it.
+func shutDownWSConns(wsConns map[net.Conn]*gettyWSConn) {
+	if len(wsConns) == 0 {
+		return
+	}
+
+	deadline := time.Now().Add(serverFastFailTimeout)
+	var frames sync.WaitGroup
+	for _, wsConn := range wsConns {
+		if wsConn != nil {
+			frames.Add(1)
+			go func(wsConn *gettyWSConn) {
+				defer frames.Done()
+				wsConn.writeCloseFrame(deadline)
+			}(wsConn)
+		}
+	}
+	// Every WriteControl honours @deadline, so this wait is bounded too.
+	frames.Wait()
+	for conn := range wsConns {
+		closeTransport(conn)
+	}
+}
+
+// closeTransport closes the connection without the TLS close_notify write,
+// whose stale write deadline can otherwise hold the close to SetWriteTimeout.
+func closeTransport(conn net.Conn) {
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		conn = tlsConn.NetConn()
+	}
+	_ = conn.Close()
 }
 
 func (s *server) GetTaskPool() gxsync.GenericTaskPool {
@@ -575,8 +611,18 @@ func (s *server) trackWSConn(conn net.Conn) bool {
 	if s.IsClosed() {
 		return false
 	}
-	s.wsConns[conn] = struct{}{}
+	s.wsConns[conn] = nil
 	return true
+}
+
+// attachWSConn records the upgraded connection so shutdown can send it a Close
+// frame. A connection the shutdown already took away is left alone.
+func (s *server) attachWSConn(transport net.Conn, conn *gettyWSConn) {
+	s.lock.Lock()
+	if _, ok := s.wsConns[transport]; ok {
+		s.wsConns[transport] = conn
+	}
+	s.lock.Unlock()
 }
 
 func (s *server) forgetWSConn(conn net.Conn) {
@@ -631,7 +677,9 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	// conn.SetReadLimit(int64(handler.maxMsgLen))
 	ss := newWSSession(conn, s.server).(*session)
-	ss.Connection.(*gettyWSConn).server = s.server
+	wsConn := ss.Connection.(*gettyWSConn)
+	wsConn.server = s.server
+	s.server.attachWSConn(transport, wsConn)
 	err = callNewSession(s.newSession, ss)
 	if err != nil {
 		log.Warnf("server{%s}.newSession() = err {%s}", s.server.addr, err)

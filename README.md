@@ -446,8 +446,10 @@ second call to complete. Errors and panics in either initialization callback do
 not keep the server in this early-return mode.
 
 For WS/WSS, `Server.Close()` gives HTTP requests one second to finish, then
-force-closes any remaining HTTP connections. It also closes upgraded WebSocket
-connections before returning. Session callbacks may finish asynchronously.
+force-closes any remaining HTTP connections. Upgraded WebSocket connections get a
+best-effort Close frame within the same one-second budget and are then closed
+directly, without the TLS close_notify write, so a peer that stopped reading
+cannot hold `Close()`. Session callbacks may finish asynchronously.
 
 #### Event Loop
 

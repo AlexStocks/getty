@@ -725,8 +725,118 @@ func TestWebsocketServerUpgradedSession(t *testing.T) {
 				t.Fatalf("echo after upgrade deadlines = %q, %v", reply, err)
 			}
 			srv.Close()
+			assertWSCloseFrame(t, peer)
 			assertPeerClosed(t, peer.UnderlyingConn(), "Server.Close after WebSocket upgrade")
 		})
+	}
+}
+
+// assertWSCloseFrame checks that the peer's next message is the server's
+// normal WebSocket Close frame.
+func assertWSCloseFrame(t *testing.T, peer *websocket.Conn) {
+	t.Helper()
+
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var closeErr *websocket.CloseError
+	if _, _, err := peer.ReadMessage(); !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseNormalClosure {
+		t.Fatalf("expected a normal Close frame from Server.Close, got %v", err)
+	}
+}
+
+// writeSignalConn reports the first connection write started after arming,
+// which is how a test observes a writer blocked on a net.Pipe peer that never
+// reads.
+type writeSignalConn struct {
+	startupDistinctAddrConn
+	armed   atomic.Bool
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *writeSignalConn) Write(p []byte) (int, error) {
+	if c.armed.Load() {
+		c.once.Do(func() { close(c.entered) })
+	}
+	return c.Conn.Write(p)
+}
+
+// TestWebsocketServerCloseSkipsStalledWriter: a writer blocked on a peer that
+// stopped reading holds Gorilla's write lock, so shutdown can only attempt the
+// Close frame. Server.Close() must give up at its budget instead of waiting for
+// the writer, and must close the transport so the writer returns.
+func TestWebsocketServerCloseSkipsStalledWriter(t *testing.T) {
+	const upgrade = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+	srv := newServer(WS_SERVER, WithWebsocketServerPath("/ws"),
+		WithWebsocketServerReadHeaderTimeout(time.Minute), WithWebsocketServerIdleTimeout(time.Minute),
+		WithWebsocketServerHandshakeTimeout(time.Minute))
+	local, peer := net.Pipe()
+	defer peer.Close()
+	stalled := &writeSignalConn{startupDistinctAddrConn: startupDistinctAddrConn{Conn: local}, entered: make(chan struct{})}
+	srv.streamListener = &wsPipeListener{conn: stalled, closed: make(chan struct{})}
+	sessions := make(chan *gettyWSConn, 1)
+	srv.runWSEventLoop(func(ss Session) error {
+		ss.SetPkgHandler(wholeBufferReadWriter{})
+		ss.SetEventListener(&echoBytesListener{})
+		wsConn := ss.(*session).Connection.(*gettyWSConn)
+		// Longer than the shutdown budget, so waiting for this writer shows.
+		wsConn.SetWriteTimeout(5 * time.Second)
+		sessions <- wsConn
+		return nil
+	}, nil)
+	defer srv.Close()
+
+	if _, err := io.WriteString(peer, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the 101 response so the upgrade and the session callback finish.
+	reader := bufio.NewReader(peer)
+	for ended := false; !ended; {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		ended = line == "\r\n"
+	}
+	var wsConn *gettyWSConn
+	select {
+	case wsConn = <-sessions:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session was not created")
+	}
+
+	// The send below blocks on the pipe, which the test never drains, so it
+	// holds Gorilla's write lock the way a Send to a stalled peer does.
+	stalled.armed.Store(true)
+	sent := make(chan error, 1)
+	go func() {
+		_, err := wsConn.Send(make([]byte, 4096))
+		sent <- err
+	}()
+	select {
+	case <-stalled.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the writer did not start")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		srv.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(4 * time.Second):
+		t.Fatal("Close waited for the stalled writer")
+	}
+	select {
+	case <-sent:
+	case <-time.After(4 * time.Second):
+		t.Fatal("the stalled writer did not return after Close")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected the transport to be closed without a Close frame, got %v", err)
 	}
 }
 
