@@ -99,6 +99,9 @@ type server struct {
 	wg   sync.WaitGroup
 	// initializing counts active TCP/UDP initialization callbacks under lock.
 	initializing int
+	// rejections bounds the accept loop's rejection logging. Only the accept
+	// loop goroutine touches it.
+	rejections rejectionLogLimiter
 }
 
 func (s *server) init(opts ...ServerOption) {
@@ -112,6 +115,7 @@ func newServer(t EndPointType, opts ...ServerOption) *server {
 		endPointID:   serverID.Add(1),
 		endPointType: t,
 		done:         make(chan struct{}),
+		rejections:   rejectionLogLimiter{interval: rejectionLogInterval},
 	}
 
 	s.init(opts...)
@@ -372,6 +376,33 @@ type acceptedConnError struct{ err error }
 func (e *acceptedConnError) Error() string { return e.err.Error() }
 func (e *acceptedConnError) Unwrap() error { return e.err }
 
+// rejectionLogInterval bounds how often the accept loop reports rejected
+// sessions. Without it a flood of rejected connections logs one line per
+// connection, which is the storm #130's accept backoff used to cap by accident.
+var rejectionLogInterval = time.Second
+
+// rejectionLogLimiter folds rejections arriving within one interval into the
+// next reported line, so log volume is decoupled from the connection rate.
+type rejectionLogLimiter struct {
+	interval   time.Duration
+	next       time.Time
+	suppressed int // rejections folded into the next reported line
+	total      int
+}
+
+// allow records a rejection at @now and reports whether it is logged, along
+// with the number of rejections folded into it.
+func (l *rejectionLogLimiter) allow(now time.Time) (suppressed int, ok bool) {
+	l.total++
+	if now.Before(l.next) {
+		l.suppressed++
+		return 0, false
+	}
+	suppressed, l.suppressed = l.suppressed, 0
+	l.next = now.Add(l.interval)
+	return suppressed, true
+}
+
 // accept accepts a connection, configures its session and runs session startup.
 // If initialization fails before run, it closes the accepted connection.
 // Session startup handles OnOpen failure and shutdown through its own lifecycle.
@@ -397,13 +428,22 @@ func (s *server) accept(newSession NewSessionCallback) (Session, error) {
 		if !errors.Is(err, errServerClosed) {
 			// A callback rejection is local to this connection. Keep Info to one
 			// line without a stack; retain multi-line diagnostics separately at
-			// Debug for callback panics.
+			// Debug for callback panics. Rejections are also reported at most
+			// once per interval with a count of the folded ones, so a rejection
+			// flood cannot log at the connection rate.
 			message := err.Error()
 			if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
 				log.Debugf("server{%s} rejected connection from %v: %v", s.addr, conn.RemoteAddr(), err)
 				message = message[:lineEnd]
 			}
-			log.Infof("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
+			if suppressed, ok := s.rejections.allow(time.Now()); ok {
+				if suppressed == 0 {
+					log.Infof("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
+				} else {
+					log.Infof("server{%s} rejected connection from %v: %s (+%d suppressed, %d total)",
+						s.addr, conn.RemoteAddr(), message, suppressed, s.rejections.total)
+				}
+			}
 		}
 		return nil, &acceptedConnError{err: err}
 	}

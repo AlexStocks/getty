@@ -921,9 +921,19 @@ func TestTCPAcceptBacksOffOnPersistentError(t *testing.T) {
 // TestTCPRejectedSessionsDoNotBackOffAccept is the regression test for #192.
 // NewSessionCallback rejections belong to one accepted connection, not to the
 // listener, so they must not make the next valid client wait through #130's
-// exponential accept backoff.
+// exponential accept backoff. They are also rate limited, so a flood of them
+// cannot log at the connection rate.
 func TestTCPRejectedSessionsDoNotBackOffAccept(t *testing.T) {
 	const rejections = 10
+
+	// Keep every rejection inside one report interval, whatever the machine's speed.
+	previousInterval := rejectionLogInterval
+	rejectionLogInterval = time.Hour
+	t.Cleanup(func() { rejectionLogInterval = previousInterval })
+	capture := &logLineRecorder{}
+	previousLogger := logutil.GetLogger()
+	logutil.SetLogger(capture)
+	defer logutil.SetLogger(previousLogger)
 
 	srv := newServer(TCP_SERVER, WithLocalAddress("127.0.0.1:0"))
 	opened := make(chan struct{})
@@ -971,6 +981,40 @@ func TestTCPRejectedSessionsDoNotBackOffAccept(t *testing.T) {
 	}
 	if got := calls.Load(); got != rejections+1 {
 		t.Fatalf("NewSessionCallback calls = %d, want %d", got, rejections+1)
+	}
+	var reports int
+	for _, line := range capture.snapshot() {
+		if strings.Contains(line, "rejected connection") {
+			reports++
+		}
+	}
+	if reports != 1 {
+		t.Fatalf("rejection log lines = %d for %d rejections in one interval, want 1: %q",
+			reports, rejections, capture.snapshot())
+	}
+}
+
+func TestRejectionLogLimiter(t *testing.T) {
+	var limiter rejectionLogLimiter
+	limiter.interval = time.Second
+	start := time.Unix(0, 0)
+
+	if suppressed, ok := limiter.allow(start); !ok || suppressed != 0 {
+		t.Fatalf("first rejection: suppressed=%d ok=%v, want it reported at once", suppressed, ok)
+	}
+	for i := range 5 {
+		if suppressed, ok := limiter.allow(start.Add(time.Duration(i) * time.Millisecond)); ok || suppressed != 0 {
+			t.Fatalf("rejection inside the interval reported: suppressed=%d ok=%v", suppressed, ok)
+		}
+	}
+	if suppressed, ok := limiter.allow(start.Add(time.Second)); !ok || suppressed != 5 {
+		t.Fatalf("rejection after the interval: suppressed=%d ok=%v, want the 5 folded ones reported", suppressed, ok)
+	}
+	if suppressed, ok := limiter.allow(start.Add(2 * time.Second)); !ok || suppressed != 0 {
+		t.Fatalf("isolated rejection: suppressed=%d ok=%v, want it reported alone", suppressed, ok)
+	}
+	if limiter.total != 8 {
+		t.Fatalf("total rejections counted = %d, want 8", limiter.total)
 	}
 }
 
