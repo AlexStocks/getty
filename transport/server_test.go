@@ -957,3 +957,220 @@ func TestUDPServerInitFailureStopsServer(t *testing.T) {
 		t.Fatal("Close() hung after UDP init failure")
 	}
 }
+
+type udpEndpointTestCodec struct{}
+
+func (udpEndpointTestCodec) Read(_ Session, data []byte) (any, int, error) {
+	return append([]byte(nil), data...), len(data), nil
+}
+
+func (udpEndpointTestCodec) Write(_ Session, pkg any) ([]byte, error) {
+	return pkg.([]byte), nil
+}
+
+type udpEndpointTestListener struct {
+	onOpen                        func(Session) error
+	onCron                        func(Session)
+	opens, closes, errs, messages atomic.Int32
+}
+
+func (l *udpEndpointTestListener) OnOpen(s Session) error {
+	l.opens.Add(1)
+	if l.onOpen != nil {
+		return l.onOpen(s)
+	}
+	return nil
+}
+
+func (l *udpEndpointTestListener) OnClose(Session) {
+	l.closes.Add(1)
+}
+
+func (l *udpEndpointTestListener) OnError(Session, error) {
+	l.errs.Add(1)
+}
+
+func (l *udpEndpointTestListener) OnCron(s Session) {
+	if l.onCron != nil {
+		l.onCron(s)
+	}
+}
+
+func (l *udpEndpointTestListener) OnMessage(Session, any) {
+	l.messages.Add(1)
+}
+
+func assertUDPEndpointClosed(t *testing.T, srv Server) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !srv.IsClosed() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !srv.IsClosed() {
+		t.Fatal("UDP endpoint left IsClosed() false after its only session ended")
+	}
+
+	pc := srv.(PacketServer).PacketConn()
+	_ = pc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, _, err := pc.ReadFrom(make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("packet listener read returned %v, want net.ErrClosed", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		srv.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() hung after UDP endpoint stopped")
+	}
+}
+
+// TestUDPServerOnOpenFailureStopsServer verifies that when a UDP endpoint's
+// single session fails in OnOpen (returning an error or panicking), the server
+// transitions to closed together with the shared packet listener.
+func TestUDPServerOnOpenFailureStopsServer(t *testing.T) {
+	cases := []struct {
+		name   string
+		onOpen func(Session) error
+	}{
+		{
+			name: "OnOpen returns error",
+			onOpen: func(Session) error {
+				return errors.New("test UDP OnOpen failure")
+			},
+		},
+		{
+			name: "OnOpen panics",
+			onOpen: func(Session) error {
+				panic("test UDP OnOpen panic")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewUDPEndPoint(WithLocalAddress("127.0.0.1:0"))
+			defer srv.Close()
+
+			l := &udpEndpointTestListener{onOpen: tc.onOpen}
+			srv.RunEventLoop(func(s Session) error {
+				s.SetPkgHandler(udpEndpointTestCodec{})
+				s.SetEventListener(l)
+				return nil
+			})
+
+			assertUDPEndpointClosed(t, srv)
+
+			if got := l.opens.Load(); got != 1 {
+				t.Fatalf("OnOpen called %d times, want 1", got)
+			}
+			if got := l.errs.Load(); got != 0 {
+				t.Fatalf("OnError called %d times, want 0", got)
+			}
+			if got := l.closes.Load(); got != 0 {
+				t.Fatalf("OnClose called %d times, want 0", got)
+			}
+		})
+	}
+}
+
+// TestUDPServerSessionCloseStopsServer verifies that once a started UDP
+// endpoint session exits (via Close, Reset, OnOpen closing itself, or OnCron
+// panicking), the server transitions to closed together with the shared socket.
+func TestUDPServerSessionCloseStopsServer(t *testing.T) {
+	t.Run("session Close", func(t *testing.T) {
+		srv := NewUDPEndPoint(WithLocalAddress("127.0.0.1:0"))
+		defer srv.Close()
+
+		opened := make(chan Session, 1)
+		l := &udpEndpointTestListener{
+			onOpen: func(s Session) error {
+				opened <- s
+				return nil
+			},
+		}
+		srv.RunEventLoop(func(s Session) error {
+			s.SetPkgHandler(udpEndpointTestCodec{})
+			s.SetEventListener(l)
+			s.SetReadTimeout(50 * time.Millisecond)
+			return nil
+		})
+
+		ss := <-opened
+		ss.Close()
+
+		assertUDPEndpointClosed(t, srv)
+
+		if got := l.opens.Load(); got != 1 {
+			t.Fatalf("OnOpen called %d times, want 1", got)
+		}
+		if got := l.closes.Load(); got != 1 {
+			t.Fatalf("OnClose called %d times, want 1", got)
+		}
+	})
+
+	t.Run("OnOpen closes session", func(t *testing.T) {
+		srv := NewUDPEndPoint(WithLocalAddress("127.0.0.1:0"))
+		defer srv.Close()
+
+		l := &udpEndpointTestListener{
+			onOpen: func(s Session) error {
+				s.Close()
+				return nil
+			},
+		}
+		srv.RunEventLoop(func(s Session) error {
+			s.SetPkgHandler(udpEndpointTestCodec{})
+			s.SetEventListener(l)
+			return nil
+		})
+
+		assertUDPEndpointClosed(t, srv)
+	})
+
+	t.Run("session Reset", func(t *testing.T) {
+		srv := NewUDPEndPoint(WithLocalAddress("127.0.0.1:0"))
+		defer srv.Close()
+
+		opened := make(chan Session, 1)
+		l := &udpEndpointTestListener{
+			onOpen: func(s Session) error {
+				opened <- s
+				return nil
+			},
+		}
+		srv.RunEventLoop(func(s Session) error {
+			s.SetPkgHandler(udpEndpointTestCodec{})
+			s.SetEventListener(l)
+			return nil
+		})
+
+		ss := <-opened
+		ss.Reset()
+
+		assertUDPEndpointClosed(t, srv)
+	})
+
+	t.Run("OnCron panics", func(t *testing.T) {
+		srv := NewUDPEndPoint(WithLocalAddress("127.0.0.1:0"))
+		defer srv.Close()
+
+		l := &udpEndpointTestListener{
+			onCron: func(Session) {
+				panic("test UDP OnCron panic")
+			},
+		}
+		srv.RunEventLoop(func(s Session) error {
+			s.SetPkgHandler(udpEndpointTestCodec{})
+			s.SetEventListener(l)
+			s.SetCronPeriod(20)
+			return nil
+		})
+
+		assertUDPEndpointClosed(t, srv)
+	})
+}

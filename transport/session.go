@@ -1540,6 +1540,7 @@ func (s *session) gc() {
 	var conn Connection
 	var wait time.Duration
 	var lifecycle *sessionLifecycle
+	var endPoint EndPoint
 
 	s.lock.Lock()
 	if s.attrs != nil {
@@ -1548,6 +1549,7 @@ func (s *session) gc() {
 		s.Connection = nil
 		wait = s.wait
 		lifecycle = s.lifecycle
+		endPoint = s.endPoint
 		if conn != nil && lifecycle != nil {
 			// Register cleanup before another gc/reset can see the detached
 			// connection and begin waiting for lifecycle completion.
@@ -1555,6 +1557,17 @@ func (s *session) gc() {
 		}
 	}
 	s.lock.Unlock()
+
+	if conn != nil {
+		if srv, ok := endPoint.(*server); ok && srv.endPointType == UDP_ENDPOINT {
+			// #207: a UDP endpoint serves all peers over this single session's
+			// shared packet listener. Once the session tears down and closes
+			// that socket, mark the endpoint closed as well so IsClosed() and
+			// Close() callers observe the shutdown instead of seeing a live
+			// server on a closed socket.
+			srv.stop()
+		}
+	}
 
 	go func(conn Connection, wait time.Duration, lifecycle *sessionLifecycle) {
 		if conn != nil && lifecycle != nil {
