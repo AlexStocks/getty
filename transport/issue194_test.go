@@ -308,8 +308,8 @@ func TestTCPBatchCloseUnblocksWriters(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reset=%t", reset), func(t *testing.T) {
 			raw, peer := net.Pipe()
-			defer raw.Close()
-			defer peer.Close()
+			defer func() { _ = raw.Close() }()
+			defer func() { _ = peer.Close() }()
 			conn := &batchBlockingConn{Conn: raw, entered: make(chan struct{}, 2)}
 			ss := newTCPSession(conn, nil).(*session)
 			ss.SetWriteTimeout(time.Minute) // shutdown must end the blocked write
