@@ -231,13 +231,13 @@ func TestHandleUDPPackageResizesReadBufferAfterLimitChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 
 	sender, err := net.DialUDP("udp", nil, listener.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sender.Close()
+	defer func() { _ = sender.Close() }()
 
 	dataLengths := make(chan int, 2)
 	resume := make(chan struct{}, 1)
@@ -299,13 +299,13 @@ func TestHandleUDPPackageConcurrentLimitUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 
 	sender, err := net.DialUDP("udp", nil, listener.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sender.Close()
+	defer func() { _ = sender.Close() }()
 
 	dataLengths := make(chan int)
 	ss := newUDPSession(listener, newServer(UDP_ENDPOINT)).(*session)
