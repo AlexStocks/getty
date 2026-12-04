@@ -20,7 +20,6 @@ package getty
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"math"
@@ -1222,19 +1221,11 @@ func (s *session) handleTCPPackage() error {
 
 	pktBuf = gxbytes.NewBuffer(nil)
 
+	// A *tls.Conn is already handshaken when it gets here: a server session's
+	// handshake runs under WithServerTlsHandshakeTimeout in startSession, and a
+	// client's completes inside tls.DialWithDialer. No handshake is retried in
+	// the read loop, so there is a single timeout source per side.
 	conn = s.Connection.(*gettyTCPConn)
-	if tlsConn, ok := conn.conn.(*tls.Conn); ok {
-		tlsHandshaketime := defaultTLSHandshakeTimeout
-		if s.ReadTimeout() > 0 {
-			tlsHandshaketime = s.ReadTimeout()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), tlsHandshaketime)
-		defer cancel()
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			log.Errorf("[tlsConn.HandshakeContext] = error:%+v", err)
-			return perrors.Wrap(err, "tlsConn.HandshakeContext")
-		}
-	}
 	for {
 		if s.IsClosed() {
 			err = nil
