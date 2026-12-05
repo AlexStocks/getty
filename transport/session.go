@@ -1324,10 +1324,23 @@ func (s *session) handleUDPPackage() error {
 	)
 
 	conn = s.Connection.(*gettyUDPConn)
-	bufp = gxbytes.AcquireBytes(udpReadBufferSize(s.maxMsgLen))
-	defer gxbytes.ReleaseBytes(bufp)
-	buf = *bufp
+	defer func() {
+		if bufp != nil {
+			gxbytes.ReleaseBytes(bufp)
+		}
+	}()
 	for !s.IsClosed() {
+		// Use one limit snapshot for the read buffer and this datagram's length check.
+		s.lock.RLock()
+		maxMsgLen := s.maxMsgLen
+		s.lock.RUnlock()
+		if readBufferSize := udpReadBufferSize(maxMsgLen); len(buf) != readBufferSize {
+			if bufp != nil {
+				gxbytes.ReleaseBytes(bufp)
+			}
+			bufp = gxbytes.AcquireBytes(readBufferSize)
+			buf = *bufp
+		}
 
 		bufLen, addr, err = conn.recv(buf)
 		if log.IsDebugEnabled() {
@@ -1357,8 +1370,8 @@ func (s *session) handleUDPPackage() error {
 		if log.IsDebugEnabled() {
 			log.Debugf("s.reader.Read() = pkg:%#v, pkgLen:%d, err:%+v", pkg, pkgLen, perrors.WithStack(err))
 		}
-		if err == nil && s.maxMsgLen > 0 && bufLen > int(s.maxMsgLen) {
-			err = perrors.Errorf("Message Too Long, bufLen %d, session max message len %d", bufLen, s.maxMsgLen)
+		if err == nil && maxMsgLen > 0 && bufLen > int(maxMsgLen) {
+			err = perrors.Errorf("Message Too Long, bufLen %d, session max message len %d", bufLen, maxMsgLen)
 		}
 		if err != nil {
 			log.Warnf("%s, [session.handleUDPPackage] = len:%d, error:%+v",
