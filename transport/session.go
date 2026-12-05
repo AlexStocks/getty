@@ -1282,6 +1282,9 @@ func (s *session) handleTCPPackage() error {
 						err = perrors.Errorf("incomplete package length %d > session max message len %d", pktBuf.Len(), maxMsgLen)
 					}
 				}
+				if err == nil && pkg != nil && pkgLen <= 0 {
+					err = perrors.Errorf("invalid package length %d returned by Reader", pkgLen)
+				}
 				// handle case 1
 				if err != nil {
 					log.Warnf("%s, [session.handleTCPPackage] = len{%d}, error:%+v",
