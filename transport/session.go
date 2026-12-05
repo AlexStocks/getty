@@ -20,7 +20,6 @@ package getty
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"math"
@@ -1222,19 +1221,11 @@ func (s *session) handleTCPPackage() error {
 
 	pktBuf = gxbytes.NewBuffer(nil)
 
+	// A *tls.Conn is already handshaken when it gets here: a server session's
+	// handshake runs under WithServerTlsHandshakeTimeout in startSession, and a
+	// client's completes inside tls.DialWithDialer. No handshake is retried in
+	// the read loop, so there is a single timeout source per side.
 	conn = s.Connection.(*gettyTCPConn)
-	if tlsConn, ok := conn.conn.(*tls.Conn); ok {
-		tlsHandshaketime := defaultTLSHandshakeTimeout
-		if s.ReadTimeout() > 0 {
-			tlsHandshaketime = s.ReadTimeout()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), tlsHandshaketime)
-		defer cancel()
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			log.Errorf("[tlsConn.HandshakeContext] = error:%+v", err)
-			return perrors.Wrap(err, "tlsConn.HandshakeContext")
-		}
-	}
 	for {
 		if s.IsClosed() {
 			err = nil
@@ -1333,10 +1324,23 @@ func (s *session) handleUDPPackage() error {
 	)
 
 	conn = s.Connection.(*gettyUDPConn)
-	bufp = gxbytes.AcquireBytes(udpReadBufferSize(s.maxMsgLen))
-	defer gxbytes.ReleaseBytes(bufp)
-	buf = *bufp
+	defer func() {
+		if bufp != nil {
+			gxbytes.ReleaseBytes(bufp)
+		}
+	}()
 	for !s.IsClosed() {
+		// Use one limit snapshot for the read buffer and this datagram's length check.
+		s.lock.RLock()
+		maxMsgLen := s.maxMsgLen
+		s.lock.RUnlock()
+		if readBufferSize := udpReadBufferSize(maxMsgLen); len(buf) != readBufferSize {
+			if bufp != nil {
+				gxbytes.ReleaseBytes(bufp)
+			}
+			bufp = gxbytes.AcquireBytes(readBufferSize)
+			buf = *bufp
+		}
 
 		bufLen, addr, err = conn.recv(buf)
 		if log.IsDebugEnabled() {
@@ -1366,8 +1370,8 @@ func (s *session) handleUDPPackage() error {
 		if log.IsDebugEnabled() {
 			log.Debugf("s.reader.Read() = pkg:%#v, pkgLen:%d, err:%+v", pkg, pkgLen, perrors.WithStack(err))
 		}
-		if err == nil && s.maxMsgLen > 0 && bufLen > int(s.maxMsgLen) {
-			err = perrors.Errorf("Message Too Long, bufLen %d, session max message len %d", bufLen, s.maxMsgLen)
+		if err == nil && maxMsgLen > 0 && bufLen > int(maxMsgLen) {
+			err = perrors.Errorf("Message Too Long, bufLen %d, session max message len %d", bufLen, maxMsgLen)
 		}
 		if err != nil {
 			log.Warnf("%s, [session.handleUDPPackage] = len:%d, error:%+v",

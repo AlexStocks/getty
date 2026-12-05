@@ -252,7 +252,7 @@ func TestServerCloseWaitsAfterStartup(t *testing.T) {
 	}
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = local.Close(); _ = remote.Close() })
-	srv.streamListener = &singleAcceptListener{conn: &startupDistinctAddrConn{Conn: local}}
+	srv.streamListener = newSingleAcceptListener(&startupDistinctAddrConn{Conn: local})
 	entered := make(chan struct{})
 	releaseInit := make(chan struct{})
 	releaseLoop := make(chan struct{})
@@ -303,7 +303,7 @@ func TestServerStartupFailureReleasesActivity(t *testing.T) {
 				srv := newServer(TCP_SERVER)
 				local, remote := net.Pipe()
 				t.Cleanup(func() { _ = local.Close(); _ = remote.Close() })
-				srv.streamListener = &singleAcceptListener{conn: &startupDistinctAddrConn{Conn: local}}
+				srv.streamListener = newSingleAcceptListener(&startupDistinctAddrConn{Conn: local})
 				var ss Session
 				closeCallbackDone := make(chan struct{})
 				fail := func() error {
@@ -386,7 +386,7 @@ func TestServerCloseWaitsDuringPostCallbackCleanup(t *testing.T) {
 		Conn: &startupDistinctAddrConn{Conn: local}, entered: make(chan struct{}), release: release,
 	}
 	srv := newServer(TCP_SERVER)
-	srv.streamListener = &singleAcceptListener{conn: conn}
+	srv.streamListener = newSingleAcceptListener(conn)
 	sessions := make(chan *session, 1)
 	srv.runTCPEventLoop(func(ss Session) error {
 		ss.SetPkgHandler(wholeBufferReadWriter{})
@@ -417,7 +417,7 @@ func TestServerCloseAndResetFromOnOpen(t *testing.T) {
 	for i := range 200 {
 		srv := newServer(TCP_SERVER)
 		local, remote := net.Pipe()
-		srv.streamListener = &singleAcceptListener{conn: &startupDistinctAddrConn{Conn: local}}
+		srv.streamListener = newSingleAcceptListener(&startupDistinctAddrConn{Conn: local})
 		requests := make(chan (<-chan error), 1)
 		sessions := make(chan *session, 1)
 		srv.runTCPEventLoop(func(ss Session) error {
