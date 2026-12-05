@@ -613,9 +613,9 @@ func (r *codecPollingReader) fill() error {
 // hard wTimeout over a whole compressed burst would break connections whose
 // peer is merely slow. So write deadlines are owned here, wTimeout acts as a
 // poll interval, and a timeout is absorbed as long as the last attempt made
-// progress recently; only zero progress for codecStallTimeout (a peer that
-// genuinely stopped reading) or a shutdown surfaces the timeout, which the
-// codec latches and codecIOError turns into ErrCodecStreamBroken.
+// progress recently. A stalled peer, shutdown, or a timeout from the
+// transport that cannot be retried surfaces an error, which the codec latches
+// and codecIOError turns into ErrCodecStreamBroken.
 //
 // A partial conn.Write on timeout is resumed from the exact position, which is
 // only safe because this layer owns the byte position - callers above the

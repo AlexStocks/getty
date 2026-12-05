@@ -588,8 +588,8 @@ func TestCodecSendTLSWriteTimeout(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			raw, peer := net.Pipe()
-			defer raw.Close()
-			defer peer.Close()
+			defer func() { _ = raw.Close() }()
+			defer func() { _ = peer.Close() }()
 			injected := &codecWriteTimeoutConn{Conn: raw, waitForDeadline: true}
 			client := tls.Client(injected, clientConfig)
 			server := tls.Server(peer, serverConfig)
@@ -625,8 +625,8 @@ func TestCodecSendTLSWriteTimeout(t *testing.T) {
 
 func TestCodecSendTimeoutBeforeWriteDeadline(t *testing.T) {
 	raw, peer := net.Pipe()
-	defer raw.Close()
-	defer peer.Close()
+	defer func() { _ = raw.Close() }()
+	defer func() { _ = peer.Close() }()
 	injected := &codecWriteTimeoutConn{Conn: raw, injectTimeout: true}
 	conn := newGettyTCPConn(injected)
 	conn.SetCompressType(CompressZip)

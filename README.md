@@ -433,17 +433,37 @@ type PacketServer interface {
 
 `Server.Close()` stops accepting connections and normally waits for registered
 event loops to exit. While a TCP/UDP `NewSessionCallback` or `OnOpen` callback is
-active, it initiates shutdown without waiting for those
-loops. This allows these callbacks to call `Close()` directly without waiting for
-their own goroutine to finish.
+active, or an accepted TCP connection is still completing its TLS handshake, it
+initiates shutdown without waiting for those
+loops. This allows these callbacks - and a synchronous TLS config hook such as
+`GetConfigForClient` or `GetCertificate` - to call `Close()` directly without
+waiting for their own goroutine to finish.
 
 This exception applies to the whole server: an external goroutine calling
-`Close()` while an initialization callback is active may also return before the event loops
+`Close()` while an initialization callback or TLS handshake is active may also
+return before the event loops
 exit. It does not identify which goroutine called `Close()`. Let initialization
 return; call `Close()` again from outside the callbacks afterwards if the caller
 needs to wait for loop termination. Do not wait inside the callback for that
 second call to complete. Errors and panics in either initialization callback do
 not keep the server in this early-return mode.
+
+Each accepted TCP connection completes its TLS handshake and its initialization
+on its own goroutine, not on the accept goroutine. A TLS client that finishes the
+TCP handshake and then sends no ClientHello is disconnected when
+`WithServerTlsHandshakeTimeout` expires (3 seconds by default) instead of holding
+up new connections, and a slow `OnOpen` does not stop other clients from being
+accepted. `Server.Close()` cancels a handshake that is still in progress and
+returns without waiting for it. Another `Close()` issued while the handshake is
+still active also returns without waiting, and the public API does not report
+when startup has ended; only a `Close()` issued after that point waits for
+cleanup.
+`NewSessionCallback` and `OnOpen` for different connections may therefore run
+concurrently; guard shared state. At most `WithServerMaxConcurrentStartups`
+connections (1024 by default) may be starting up at once; while that many are
+still in their handshake or callbacks, the accept loop stops accepting until
+one finishes, so later connections wait in the listener backlog instead of each
+holding a goroutine and a descriptor.
 
 WS/WSS callbacks run in HTTP handler goroutines outside the server's event-loop
 wait group, so they retain the normal event-loop wait. This wait does not include
@@ -494,6 +514,8 @@ Getty uses functional options pattern to configure servers and clients, providin
 **TLS Configuration**
 - **`WithServerSslEnabled(sslEnabled bool)`**: Enable/disable SSL
 - **`WithServerTlsConfigBuilder(builder TlsConfigBuilder)`**: Set TLS config builder
+- **`WithServerTlsHandshakeTimeout(timeout time.Duration)`**: Set the deadline for the TLS handshake of an accepted TCP connection, 3 seconds by default. Only positive values are used. The handshake runs before `NewSessionCallback` and `OnOpen`.
+- **`WithServerMaxConcurrentStartups(n int)`**: Set how many accepted connections a TCP server may be starting up at once, counting the TLS handshake and the `NewSessionCallback` and `OnOpen` callbacks, 1024 by default. Once that many are still starting, the accept loop stops accepting until one finishes. Only positive values are used.
 
 #### Client Options
 
