@@ -824,7 +824,8 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 	return totalSize, nil
 }
 
-// WriteBytesArray Write multiple packages at once. so we invoke write sys.call just one time.
+// WriteBytesArray writes the given buffers as a batch. On TCP sessions, the
+// batch stays contiguous relative to other session writes.
 func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	if s.IsClosed() {
 		return 0, ErrSessionClosed
@@ -833,7 +834,6 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 		return s.WriteBytes(pkgs[0])
 	}
 
-	// reduce syscall and memcopy for multiple packages
 	// #103: guard s.Connection against concurrent gc() nil-ing it.
 	s.lock.RLock()
 	conn := s.Connection
@@ -844,11 +844,12 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	if _, ok := conn.(*gettyTCPConn); ok {
 		s.packetLock.RLock()
 		defer s.packetLock.RUnlock()
+		// The connection keeps the batch contiguous, using a vector write
+		// where available or serializing the writes itself.
 		lg, err := conn.Send(pkgs)
 		if err != nil {
-			// net.Buffers.WriteTo (writev) can write a prefix and then fail:
-			// report those bytes instead of pretending nothing went out, which
-			// would make a caller resend an already-delivered prefix.
+			// Keep the reported prefix so callers can account for bytes
+			// written before the failure.
 			return lg, perrors.Wrapf(err, "s.Connection.Write(pkgs num:%d)", len(pkgs))
 		}
 		return lg, nil
@@ -863,8 +864,8 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 		// connection serialises one WriteMessage at a time, not the whole loop,
 		// so with a read lock a concurrent Send/WriteBytes could land between
 		// two of this batch's messages (A1, B1, A2) and the peer would see a
-		// batch it cannot recognise. The tcp path gets this for free because its
-		// whole batch is one conn.Send.
+		// batch it cannot recognise. The TCP connection serializes a full batch
+		// with its other writes.
 		s.packetLock.Lock()
 		defer s.packetLock.Unlock()
 		total := 0
@@ -1674,8 +1675,8 @@ func (s *session) Send(pkg any) (int, error) {
 	// the maxPacketLen-sized fragments of a concurrent WriteBytes (corrupting the
 	// peer's byte stream framing) or run inside the temporary write-timeout
 	// window that WritePkg(timeout>0) owns via packetLock.Lock.
-	// A read lock is enough: Send performs exactly one conn.Send, so it only has
-	// to be mutually exclusive with the fragmenting (write-locked) writer.
+	// The connection serializes its writes, including TCP batches. The read
+	// lock here coordinates Send with the session's exclusive writers.
 	s.packetLock.RLock()
 	defer s.packetLock.RUnlock()
 	// Snapshot the connection under s.lock and release it before conn.Send:
