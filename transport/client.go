@@ -524,12 +524,12 @@ func (c *client) RunEventLoop(newSession NewSessionCallback) {
 	<-c.runReconnect()
 }
 
-// runReconnectAfterDisconnect makes a short-lived TCP connection consume one
+// runReconnectAfterDisconnect makes a short-lived stream connection consume one
 // reconnect interval. A connection that lived longer can reconnect immediately.
 // Initial pool filling and the failed-dial attempt budget remain unchanged.
 func (c *client) runReconnectAfterDisconnect() {
 	c.Lock()
-	if c.endPointType == TCP_CLIENT {
+	if c.endPointType == TCP_CLIENT || c.endPointType == WS_CLIENT || c.endPointType == WSS_CLIENT {
 		interval := time.Duration(c.reconnectInterval)
 		if interval == 0 {
 			interval = defaultReconnectInterval

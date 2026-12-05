@@ -56,14 +56,24 @@ var (
 	serverID uatomic.Int32
 )
 
+// defaultMaxConcurrentStartups is the default number of accepted connections
+// a tcp server may be starting up at once.
+const defaultMaxConcurrentStartups = 1024
+
 // Server accepts connections and manages its registered event loops.
-// Close normally waits for those loops to exit. While any TCP/UDP session
-// NewSessionCallback or OnOpen callback is active, Close
+// Close normally waits for those loops to exit, and for accepted connections
+// whose startup is still in progress. While any TCP/UDP session
+// NewSessionCallback or OnOpen callback is active, or an accepted TCP connection
+// is still completing its TLS handshake, Close
 // initiates shutdown without waiting for the loops, even when called by another
 // goroutine. Callbacks must return so initialization and loop cleanup can finish;
 // call Close again after callbacks finish to wait. This is endpoint-wide activity tracking,
 // not detection of the calling goroutine. WS/WSS callbacks run in HTTP handlers
-// outside this wait group and retain the normal event-loop wait.
+// outside this wait group and retain the normal event-loop wait. Each accepted
+// TCP connection completes its TLS handshake and initialization on its own
+// goroutine, so a stalled client cannot hold up the next accept and
+// NewSessionCallback/OnOpen calls for different connections may run concurrently,
+// at most WithServerMaxConcurrentStartups of them at once.
 type Server interface {
 	EndPoint
 }
@@ -96,11 +106,18 @@ type server struct {
 	server         *http.Server // for ws or wss server
 	sync.Once
 	done chan struct{}
-	wg   sync.WaitGroup
+	// doneCtx is canceled together with done, so a TLS handshake or a session
+	// startup already under way stops promptly when the server closes.
+	doneCtx    context.Context
+	doneCancel context.CancelFunc
+	wg         sync.WaitGroup
+	// startupSem bounds the accepted connections starting up at once: the accept
+	// loop takes a slot before Accept and serveAcceptedConn releases it when the
+	// startup ends. newServer sizes it from maxConcurrentStartups.
+	startupSem chan struct{}
 	// initializing counts active TCP/UDP initialization callbacks under lock.
 	initializing int
-	// rejections bounds the accept loop's rejection logging. Only the accept
-	// loop goroutine touches it.
+	// rejections bounds logging across concurrent TCP session startups.
 	rejections rejectionLogLimiter
 }
 
@@ -117,8 +134,12 @@ func newServer(t EndPointType, opts ...ServerOption) *server {
 		done:         make(chan struct{}),
 		rejections:   rejectionLogLimiter{interval: rejectionLogInterval},
 	}
+	s.doneCtx, s.doneCancel = context.WithCancel(context.Background())
+	s.tlsHandshakeTimeout = defaultTLSHandshakeTimeout
+	s.maxConcurrentStartups = defaultMaxConcurrentStartups
 
 	s.init(opts...)
+	s.startupSem = make(chan struct{}, s.maxConcurrentStartups)
 
 	if t != UDP_ENDPOINT && s.sslEnabled && s.tlsConfigBuilder == nil {
 		// #125: every endpoint whose listener goes through listenTCP - tcp, ws
@@ -185,6 +206,7 @@ func (s *server) stop() {
 	default:
 		s.Do(func() {
 			close(s.done)
+			s.doneCancel()
 			s.lock.Lock()
 			if s.server != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), serverFastFailTimeout)
@@ -369,44 +391,78 @@ func callNewSession(cb NewSessionCallback, ss Session) (err error) {
 	return cb(ss)
 }
 
-// acceptedConnError marks a failure after Accept succeeded. The accept loop must
-// not apply listener-error backoff to these single-connection failures.
-type acceptedConnError struct{ err error }
-
-func (e *acceptedConnError) Error() string { return e.err.Error() }
-func (e *acceptedConnError) Unwrap() error { return e.err }
-
-// rejectionLogInterval bounds how often the accept loop reports rejected
-// sessions. Without it a flood of rejected connections logs one line per
-// connection, which is the storm #130's accept backoff used to cap by accident.
-var rejectionLogInterval = time.Second
+const rejectionLogInterval = time.Second
 
 // rejectionLogLimiter folds rejections arriving within one interval into the
-// next reported line, so log volume is decoupled from the connection rate.
+// next report so log volume is independent of connection rate.
 type rejectionLogLimiter struct {
+	mu         sync.Mutex
 	interval   time.Duration
 	next       time.Time
-	suppressed int // rejections folded into the next reported line
+	suppressed int
 	total      int
 }
 
-// allow records a rejection at @now and reports whether it is logged, along
-// with the number of rejections folded into it.
-func (l *rejectionLogLimiter) allow(now time.Time) (suppressed int, ok bool) {
+func (l *rejectionLogLimiter) allow(now time.Time) (suppressed, total int, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	l.total++
 	if now.Before(l.next) {
 		l.suppressed++
-		return 0, false
+		return 0, l.total, false
 	}
 	suppressed, l.suppressed = l.suppressed, 0
 	l.next = now.Add(l.interval)
-	return suppressed, true
+	return suppressed, l.total, true
+}
+
+func (s *server) logSessionRejection(conn net.Conn, err error) {
+	if s.IsClosed() || errors.Is(err, errServerClosed) {
+		return
+	}
+	suppressed, total, ok := s.rejections.allow(time.Now())
+	if !ok {
+		return
+	}
+
+	message := err.Error()
+	if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
+		// Keep the stack in a separate, rate-limited diagnostic.
+		log.Debugf("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
+		message = message[:lineEnd]
+	}
+	if suppressed == 0 {
+		log.Infof("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
+		return
+	}
+	log.Infof("server{%s} rejected connection from %v: %s (+%d suppressed, %d total)",
+		s.addr, conn.RemoteAddr(), message, suppressed, total)
 }
 
 // accept accepts a connection, configures its session and runs session startup.
 // If initialization fails before run, it closes the accepted connection.
 // Session startup handles OnOpen failure and shutdown through its own lifecycle.
+// The accept loop does not call this directly: it hands each accepted connection
+// to serveAcceptedConn, so a slow client cannot hold up the next accept.
 func (s *server) accept(newSession NewSessionCallback) (Session, error) {
+	conn, err := s.acceptConn()
+	if err != nil {
+		return nil, err
+	}
+
+	ss, err := s.startSession(newSession, conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, perrors.WithStack(err)
+	}
+
+	return ss, nil
+}
+
+// acceptConn accepts one connection and rejects a connection to the server's
+// own address.
+func (s *server) acceptConn() (net.Conn, error) {
 	conn, err := s.streamListener.Accept()
 	if err != nil {
 		return nil, perrors.WithStack(err)
@@ -418,37 +474,121 @@ func (s *server) accept(newSession NewSessionCallback) (Session, error) {
 		// caller just keeps accepting. The client side already closes before it
 		// reports errSelfConnect.
 		_ = conn.Close()
-		return nil, &acceptedConnError{err: errSelfConnect}
+		return nil, perrors.WithStack(errSelfConnect)
+	}
+
+	return conn, nil
+}
+
+// startSession completes the TLS handshake and then runs the session's
+// initialization callbacks.
+//
+// #191: tls.Listener.Accept returns a connection whose handshake has not run
+// yet, so the first Write in OnOpen triggers it implicitly. At that point only a
+// write deadline is armed, and a handshake waits on a read (the ClientHello),
+// which the write deadline cannot bound; the read deadline is set by the read
+// loop only after OnOpen returns. A client that completed the TCP handshake and
+// then stayed silent therefore blocked OnOpen - and the accept loop with it -
+// for as long as it stayed connected. Finishing the handshake here, under a
+// deadline, means callbacks always run on an established connection.
+func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Session, error) {
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		// The handshake is counted as initialization: a synchronous TLS config
+		// hook (GetConfigForClient, GetCertificate) runs on this goroutine and
+		// may call Close, which must return instead of waiting for the handshake
+		// it is blocking. A handshake started from another goroutine is also
+		// interrupted by doneCtx, so the shortened wait does not delay shutdown.
+		if err := s.invokeInitCallback(func() error { return s.handshakeSession(tlsConn) }); err != nil {
+			if !s.IsClosed() && !errors.Is(err, errServerClosed) {
+				log.Errorf("server{%s} TLS startup error: %v", s.addr, err)
+			}
+			return nil, err
+		}
 	}
 
 	ss := newTCPSession(conn, s)
-	err = s.initSession(newSession, ss)
-	if err != nil {
-		_ = conn.Close()
-		if !errors.Is(err, errServerClosed) {
-			// A callback rejection is local to this connection. Keep Info to one
-			// line without a stack; retain multi-line diagnostics separately at
-			// Debug for callback panics. Rejections are also reported at most
-			// once per interval with a count of the folded ones, so a rejection
-			// flood cannot log at the connection rate.
-			message := err.Error()
-			if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
-				log.Debugf("server{%s} rejected connection from %v: %v", s.addr, conn.RemoteAddr(), err)
-				message = message[:lineEnd]
-			}
-			if suppressed, ok := s.rejections.allow(time.Now()); ok {
-				if suppressed == 0 {
-					log.Infof("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
-				} else {
-					log.Infof("server{%s} rejected connection from %v: %s (+%d suppressed, %d total)",
-						s.addr, conn.RemoteAddr(), message, suppressed, s.rejections.total)
-				}
-			}
-		}
-		return nil, &acceptedConnError{err: err}
+	if err := s.initSession(newSession, ss); err != nil {
+		s.logSessionRejection(conn, err)
+		return nil, err
 	}
 
 	return ss, nil
+}
+
+// handshakeSession runs the TLS handshake and turns a panic from a TLS config
+// hook into a startup error. The hook runs synchronously on this goroutine, and
+// Go does not recover it. Before the handshake moved ahead of the session,
+// handlePackage's deferred recover contained such a panic; it must keep closing
+// one connection instead of terminating the process.
+func (s *server) handshakeSession(conn *tls.Conn) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			const size = 64 << 10
+			rBuf := make([]byte, size)
+			rBuf = rBuf[:runtime.Stack(rBuf, false)]
+			err = perrors.Errorf("[tlsHandshake] panic: err=%v\n%s", r, rBuf)
+		}
+	}()
+
+	return s.handshakeTLS(conn)
+}
+
+// handshakeTLS bounds a server-side TLS handshake and aborts it when the server
+// closes. HandshakeContext closes the connection when it fails.
+func (s *server) handshakeTLS(conn *tls.Conn) error {
+	ctx, cancel := context.WithTimeout(s.doneCtx, s.tlsHandshakeTimeout)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return perrors.Wrapf(err, "tls handshake with %s", conn.RemoteAddr())
+	}
+
+	return nil
+}
+
+// serveAcceptedConn runs a connection's startup on its own goroutine so the
+// accept loop keeps accepting. The goroutine is registered in s.wg: Close then
+// waits for startup that outlives an initialization callback, while doneCtx
+// aborts a handshake still in progress. It takes over the startup slot the
+// accept loop acquired and releases it when the startup ends.
+func (s *server) serveAcceptedConn(newSession NewSessionCallback, conn net.Conn) {
+	s.lock.Lock()
+	if s.IsClosed() {
+		s.lock.Unlock()
+		_ = conn.Close()
+		s.releaseStartup()
+		return
+	}
+	// The accept loop itself is registered in s.wg, so this Add cannot race a
+	// Wait that has already observed a zero counter.
+	s.wg.Add(1)
+	s.lock.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		defer s.releaseStartup()
+		if _, err := s.startSession(newSession, conn); err != nil {
+			_ = conn.Close()
+		}
+	}()
+}
+
+// acquireStartup takes a startup slot before the next Accept, so the accept loop
+// stops accepting once maxConcurrentStartups connections are still starting
+// instead of giving each of them a goroutine and a descriptor. Connections
+// arriving meanwhile wait in the listener backlog. It reports false when the
+// server closes first.
+func (s *server) acquireStartup() bool {
+	select {
+	case s.startupSem <- struct{}{}:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+// releaseStartup gives a startup slot back to the accept loop.
+func (s *server) releaseStartup() {
+	<-s.startupSem
 }
 
 // invokeInitCallback tracks a callback on an event-loop goroutine, so it can
@@ -527,10 +667,7 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 	}
 	go func() {
 		defer s.wg.Done()
-		var (
-			err   error
-			delay time.Duration
-		)
+		var delay time.Duration
 		for {
 			if s.IsClosed() {
 				log.Infof("server{%s} stop accepting client connect request.", s.addr)
@@ -546,15 +683,25 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				case <-gxtime.After(delay):
 				}
 			}
-			_, err = s.accept(newSession)
+			// A startup holds a goroutine and a descriptor until its handshake
+			// finishes or times out, so a flood of silent clients would grow both
+			// without bound unless the loop stops accepting at the limit.
+			if !s.acquireStartup() {
+				return
+			}
+			conn, err := s.acceptConn()
 			if err != nil {
-				if errors.Is(err, errServerClosed) {
+				s.releaseStartup()
+				if perrors.Cause(err) == errServerClosed {
 					return
 				}
-				var acceptedErr *acceptedConnError
-				if errors.As(err, &acceptedErr) {
-					// The listener is healthy; only this connection failed. Do not
-					// let callback rejections throttle later clients (#192).
+				// Close() closes the listener, so the Accept error it causes is part
+				// of a normal shutdown rather than a failure to report.
+				if s.IsClosed() {
+					return
+				}
+				if errors.Is(err, errSelfConnect) {
+					// The listener accepted a connection; reset its backoff.
 					delay = 0
 					continue
 				}
@@ -579,6 +726,7 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				continue
 			}
 			delay = 0
+			s.serveAcceptedConn(newSession, conn)
 		}
 	}()
 }
@@ -825,7 +973,8 @@ func (s *server) PacketConn() net.PacketConn {
 }
 
 // Close stops accepting connections. It waits for registered event loops unless
-// a TCP/UDP initialization callback is active; see Server for the caller contract.
+// a TCP/UDP initialization callback or a TCP TLS handshake is active; see Server
+// for the caller contract.
 func (s *server) Close() {
 	s.stop()
 	s.lock.RLock()

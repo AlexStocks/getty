@@ -432,15 +432,30 @@ type PacketServer interface {
 #### 服务端关闭
 
 `Server.Close()` 停止接受连接，通常会等待已登记的事件循环退出。TCP/UDP
-的 `NewSessionCallback` 或 `OnOpen` 初始化回调活跃期间，它发起关闭但不等待
+的 `NewSessionCallback`、`OnOpen` 初始化回调活跃期间，或已接受的 TCP 连接仍在
+完成 TLS 握手时，它发起关闭但不等待
 这些循环退出，因此可以在这两个回调中直接调用，不会等待当前回调所在的
-goroutine 结束。
+goroutine 结束（同步执行的 TLS 配置钩子，如 `GetConfigForClient`、
+`GetCertificate`，同样可以直接调用 `Close()`）。
 
-这个例外作用于整个服务端：初始化回调活跃期间，外部 goroutine 调用 `Close()`
+这个例外作用于整个服务端：初始化回调或 TLS 握手活跃期间，外部 goroutine 调用
+`Close()`
 也可能在事件循环退出前返回。这不是对调用者 goroutine 身份的识别。
 应先让回调返回；如果需要等待循环退出，在回调结束后从外部再次调用
 `Close()`。不要在回调内等待第二次调用完成。初始化回调返回错误或发生 panic
 后，也会撤销初始化活动登记，不会一直保持提前返回模式。
+
+每个被接受的 TCP 连接都在自己的 goroutine 中完成 TLS 握手和初始化，而不是在
+accept goroutine 上。已建立 TCP 连接但不发 ClientHello 的 TLS 客户端会在
+`WithServerTlsHandshakeTimeout`（默认 3 秒）到期时被断开，不会阻塞新连接；
+缓慢的 `OnOpen` 也不会阻止其他客户端被接受。`Server.Close()` 会取消仍在进行
+的握手并立即返回，不等待它结束。握手仍处于活动期时再次调用 `Close()` 同样
+不会等待；公共 API 不提供启动结束的通知，只有在启动结束之后调用 `Close()`
+才会等待清理。因此不同连接的
+`NewSessionCallback` 和 `OnOpen` 可能并发执行，共享状态需要自行同步。同一时刻最多
+只有 `WithServerMaxConcurrentStartups`（默认 1024）个连接处于启动中；当这么多连接
+都还在握手或回调里时，accept 循环会暂停接受新连接直到其中一个完成，后续连接会留在
+listener backlog 中等待，而不是各自占用一个 goroutine 和一个文件描述符。
 
 WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，
 保留原有的事件循环等待行为。该等待不包含升级后已被接管（hijacked）的
@@ -490,6 +505,8 @@ Getty 使用函数式选项模式来配置服务器和客户端，提供了灵�
 **TLS 配置**
 - **`WithServerSslEnabled(sslEnabled bool)`**: 启用/禁用 SSL
 - **`WithServerTlsConfigBuilder(builder TlsConfigBuilder)`**: 设置 TLS 配置构建器
+- **`WithServerTlsHandshakeTimeout(timeout time.Duration)`**: 设置被接受的 TCP 连接完成 TLS 握手的时限，默认 3 秒，仅接受正值。握手在 `NewSessionCallback` 和 `OnOpen` 之前完成。
+- **`WithServerMaxConcurrentStartups(n int)`**: 设置 TCP 服务器同一时刻处于启动中（TLS 握手以及 `NewSessionCallback`、`OnOpen` 回调）的连接数上限，默认 1024。达到上限后 accept 循环暂停接受新连接，直到有连接完成启动。仅接受正值。
 
 #### Client Options 客户端选项
 

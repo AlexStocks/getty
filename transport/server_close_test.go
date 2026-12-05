@@ -52,7 +52,7 @@ func TestServerCloseInsideTCPStartup(t *testing.T) {
 	// net.Pipe addresses compare equal, so use distinct endpoint names.
 	conn := &startupDistinctAddrConn{Conn: local}
 	srv := newServer(TCP_SERVER)
-	srv.streamListener = &singleAcceptListener{conn: conn}
+	srv.streamListener = newSingleAcceptListener(conn)
 	entered := make(chan struct{})
 	returned := make(chan struct{})
 	closeServer := func() {

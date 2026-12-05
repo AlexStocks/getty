@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,7 +39,9 @@ import (
 
 import (
 	"github.com/stretchr/testify/assert"
+)
 
+import (
 	logutil "github.com/AlexStocks/getty/util"
 )
 
@@ -629,13 +632,37 @@ func (c *selfConnectConn) SetWriteDeadline(time.Time) error {
 	return nil
 }
 
-// singleAcceptListener hands out one already-built connection, so accept() can
-// be driven without a real listener.
-type singleAcceptListener struct{ conn net.Conn }
+// singleAcceptListener hands out one already-built connection and then blocks
+// until it is closed, like a real listener with no further clients. Returning
+// the same connection on every call would let an accept loop that starts each
+// connection asynchronously spin up session startups for one fixture connection.
+type singleAcceptListener struct {
+	conn     net.Conn
+	accepted atomic.Bool
+	once     sync.Once
+	closed   chan struct{}
+}
 
-func (l *singleAcceptListener) Accept() (net.Conn, error) { return l.conn, nil }
-func (*singleAcceptListener) Close() error                { return nil }
-func (*singleAcceptListener) Addr() net.Addr              { return &net.TCPAddr{} }
+func newSingleAcceptListener(conn net.Conn) *singleAcceptListener {
+	return &singleAcceptListener{conn: conn, closed: make(chan struct{})}
+}
+
+func (l *singleAcceptListener) Accept() (net.Conn, error) {
+	if l.accepted.CompareAndSwap(false, true) {
+		return l.conn, nil
+	}
+	<-l.closed
+
+	return nil, net.ErrClosed
+}
+
+func (l *singleAcceptListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+
+	return nil
+}
+
+func (*singleAcceptListener) Addr() net.Addr { return &net.TCPAddr{} }
 
 // Regression test for #123: accept() logged the self-connect and returned
 // without closing the connection it had just accepted. The accept loop simply
@@ -644,15 +671,11 @@ func TestAcceptClosesSelfConnect(t *testing.T) {
 	// one addr for both directions is what makes it a self-connect
 	conn := &selfConnectConn{addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 65000}}
 	srv := newServer(TCP_SERVER)
-	srv.streamListener = &singleAcceptListener{conn: conn}
+	srv.streamListener = newSingleAcceptListener(conn)
 
 	ss, err := srv.accept(func(Session) error { return nil })
 	if !errors.Is(err, errSelfConnect) {
 		t.Fatalf("accept() error = %v, want %v", err, errSelfConnect)
-	}
-	var acceptedErr *acceptedConnError
-	if !errors.As(err, &acceptedErr) {
-		t.Fatalf("accept() error = %T, want an accepted-connection error", err)
 	}
 	if ss != nil {
 		t.Fatalf("accept() returned session %v for a self-connect", ss)
@@ -668,21 +691,29 @@ func TestAcceptSessionPanicLogSummary(t *testing.T) {
 	logutil.SetLogger(capture)
 	defer logutil.SetLogger(previousLogger)
 
-	local, remote := net.Pipe()
-	defer func() { _ = local.Close() }()
-	defer func() { _ = remote.Close() }()
 	srv := newServer(TCP_SERVER)
-	srv.streamListener = &singleAcceptListener{conn: &startupDistinctAddrConn{Conn: local}}
+	defer srv.Close()
+	srv.rejections.interval = time.Hour
 
-	_, err := srv.accept(func(Session) error { panic("callback panic") })
-	if err == nil {
-		t.Fatal("accept() lost the callback panic")
+	for _, message := range []string{"callback panic", "suppressed panic"} {
+		local, remote := net.Pipe()
+		defer func() { _ = local.Close() }()
+		defer func() { _ = remote.Close() }()
+		srv.streamListener = newSingleAcceptListener(&startupDistinctAddrConn{Conn: local})
+
+		_, err := srv.accept(func(Session) error { panic(message) })
+		if err == nil {
+			t.Fatal("accept() lost the callback panic")
+		}
 	}
 
 	var summary, diagnostic string
 	for _, line := range capture.snapshot() {
 		if !strings.Contains(line, "rejected connection") {
 			continue
+		}
+		if strings.Contains(line, "suppressed panic") {
+			t.Fatalf("suppressed panic was logged: %q", line)
 		}
 		if strings.Contains(line, "goroutine") {
 			diagnostic = line
@@ -800,11 +831,10 @@ func (l *openSignalListener) OnOpen(Session) error {
 // and the accept loop keeps serving.
 func TestUserCallbackPanicsAreContained(t *testing.T) {
 	srv := newServer(TCP_SERVER, WithLocalAddress("127.0.0.1:0"))
-	calls := 0
+	var calls atomic.Int32
 	srv.RunEventLoop(func(ss Session) error {
-		// the accept loop calls this serially, so no synchronisation is needed
-		calls++
-		switch calls {
+		// Startup runs per connection, so count the connections atomically.
+		switch calls.Add(1) {
 		case 1:
 			panic("newSession callback blew up")
 		case 2:
@@ -926,16 +956,14 @@ func TestTCPAcceptBacksOffOnPersistentError(t *testing.T) {
 func TestTCPRejectedSessionsDoNotBackOffAccept(t *testing.T) {
 	const rejections = 10
 
-	// Keep every rejection inside one report interval, whatever the machine's speed.
-	previousInterval := rejectionLogInterval
-	rejectionLogInterval = time.Hour
-	t.Cleanup(func() { rejectionLogInterval = previousInterval })
 	capture := &logLineRecorder{}
 	previousLogger := logutil.GetLogger()
 	logutil.SetLogger(capture)
 	defer logutil.SetLogger(previousLogger)
 
-	srv := newServer(TCP_SERVER, WithLocalAddress("127.0.0.1:0"))
+	// One slot makes the test wait for all rejection reports before OnOpen.
+	srv := newServer(TCP_SERVER, WithLocalAddress("127.0.0.1:0"), WithServerMaxConcurrentStartups(1))
+	srv.rejections.interval = time.Hour
 	opened := make(chan struct{})
 	var calls atomic.Int32
 	srv.RunEventLoop(func(ss Session) error {
@@ -999,22 +1027,23 @@ func TestRejectionLogLimiter(t *testing.T) {
 	limiter.interval = time.Second
 	start := time.Unix(0, 0)
 
-	if suppressed, ok := limiter.allow(start); !ok || suppressed != 0 {
+	if suppressed, _, ok := limiter.allow(start); !ok || suppressed != 0 {
 		t.Fatalf("first rejection: suppressed=%d ok=%v, want it reported at once", suppressed, ok)
 	}
-	for i := range 5 {
-		if suppressed, ok := limiter.allow(start.Add(time.Duration(i) * time.Millisecond)); ok || suppressed != 0 {
-			t.Fatalf("rejection inside the interval reported: suppressed=%d ok=%v", suppressed, ok)
-		}
+	var pending sync.WaitGroup
+	for range 5 {
+		pending.Go(func() {
+			if suppressed, _, ok := limiter.allow(start.Add(time.Millisecond)); ok || suppressed != 0 {
+				t.Errorf("rejection inside the interval reported: suppressed=%d ok=%v", suppressed, ok)
+			}
+		})
 	}
-	if suppressed, ok := limiter.allow(start.Add(time.Second)); !ok || suppressed != 5 {
+	pending.Wait()
+	if suppressed, _, ok := limiter.allow(start.Add(time.Second)); !ok || suppressed != 5 {
 		t.Fatalf("rejection after the interval: suppressed=%d ok=%v, want the 5 folded ones reported", suppressed, ok)
 	}
-	if suppressed, ok := limiter.allow(start.Add(2 * time.Second)); !ok || suppressed != 0 {
-		t.Fatalf("isolated rejection: suppressed=%d ok=%v, want it reported alone", suppressed, ok)
-	}
-	if limiter.total != 8 {
-		t.Fatalf("total rejections counted = %d, want 8", limiter.total)
+	if suppressed, total, ok := limiter.allow(start.Add(2 * time.Second)); !ok || suppressed != 0 || total != 8 {
+		t.Fatalf("isolated rejection: suppressed=%d total=%d ok=%v, want one report and eight total", suppressed, total, ok)
 	}
 }
 
