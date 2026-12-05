@@ -643,7 +643,7 @@ func TestWebsocketServerDeadlines(t *testing.T) {
 					WithWebsocketServerReadHeaderTimeout(header), WithWebsocketServerIdleTimeout(idle),
 					WithWebsocketServerHandshakeTimeout(handshake))
 				local, peer := net.Pipe()
-				defer peer.Close()
+				defer func() { _ = peer.Close() }()
 				srv.streamListener = &wsPipeListener{conn: &startupDistinctAddrConn{Conn: local}, closed: make(chan struct{})}
 				srv.runWSEventLoop(func(Session) error { return errors.New("unexpected upgrade") }, config)
 				defer srv.Close()
@@ -657,7 +657,7 @@ func TestWebsocketServerDeadlines(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer response.Body.Close()
+					defer func() { _ = response.Body.Close() }()
 					if _, err := io.Copy(io.Discard, response.Body); err != nil {
 						t.Fatal(err)
 					}
@@ -716,7 +716,7 @@ func TestWebsocketServerUpgradedSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer peer.Close()
+			defer func() { _ = peer.Close() }()
 			time.Sleep(2 * timeout)
 			if err := peer.WriteMessage(websocket.BinaryMessage, []byte("hello")); err != nil {
 				t.Fatal(err)
@@ -772,7 +772,7 @@ func TestWebsocketServerCloseSkipsStalledWriter(t *testing.T) {
 		WithWebsocketServerReadHeaderTimeout(time.Minute), WithWebsocketServerIdleTimeout(time.Minute),
 		WithWebsocketServerHandshakeTimeout(time.Minute))
 	local, peer := net.Pipe()
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	stalled := &writeSignalConn{startupDistinctAddrConn: startupDistinctAddrConn{Conn: local}, entered: make(chan struct{})}
 	srv.streamListener = &wsPipeListener{conn: stalled, closed: make(chan struct{})}
 	sessions := make(chan *gettyWSConn, 1)

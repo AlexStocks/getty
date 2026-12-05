@@ -198,7 +198,7 @@ func TestServerCloseStartupTransports(t *testing.T) {
 	default:
 	}
 	if ws != nil {
-		defer ws.Close()
+		defer func() { _ = ws.Close() }()
 		// The upgrade already succeeded, so shutdown sends the Close frame.
 		assertWSCloseFrame(t, ws)
 		assertPeerClosed(t, ws.UnderlyingConn(), "Server.Close during WebSocket initialization")
