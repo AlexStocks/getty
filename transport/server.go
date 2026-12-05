@@ -745,7 +745,11 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Warnf("upgrader.Upgrader(http.Request{%#v}) = error:%+v", r, err)
+		reqPath := ""
+		if r.URL != nil {
+			reqPath = r.URL.Path
+		}
+		log.Warnf("upgrader.Upgrade(remoteAddr:%s, path:%q) = error:%+v", r.RemoteAddr, reqPath, err)
 		return
 	}
 	if conn.RemoteAddr().String() == conn.LocalAddr().String() {
