@@ -456,7 +456,10 @@ func (c *client) connect() bool {
 		// (AlexStocks/getty issue #121 defect 3).
 		ss.SetAttribute(sessionClientKey, c)
 		ss.SetAttribute(ignoreReconnectKey, false)
-		ss.(*session).run()
+		// A run error means the heartbeat could not start and the session is
+		// already closed; clientSessionActive below reports it as a failed
+		// connect.
+		_ = ss.(*session).run()
 		c.Lock()
 		if c.ssMap == nil {
 			// the pool is gone (client.stop() already ran): drop the reconnect
