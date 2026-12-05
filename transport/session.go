@@ -96,6 +96,10 @@ type Session interface {
 	// cleanup and returns, including calls from other goroutines. Otherwise
 	// it waits for completion. Use AsyncResetter to observe completion; never
 	// wait for reset inside a callback of the session being reset.
+	// For a UDP_ENDPOINT session, Reset also closes the shared PacketConn and
+	// stops the endpoint: EndPoint.IsClosed reports true, subsequent PacketConn
+	// reads return net.ErrClosed, and the session cannot continue serving that
+	// endpoint.
 	Reset()
 	Conn() net.Conn
 	Stat() string
@@ -123,6 +127,9 @@ type Session interface {
 	WritePkg(pkg any, timeout time.Duration) (totalBytesLength int, sendBytesLength int, err error)
 	WriteBytes([]byte) (int, error)
 	WriteBytesArray(...[]byte) (int, error)
+	// Close stops the session. For a UDP_ENDPOINT session, closing the
+	// session also closes the shared PacketConn and stops the endpoint so
+	// EndPoint.IsClosed reports true and PacketConn reads return net.ErrClosed.
 	Close()
 
 	AddCloseCallback(handler, key any, callback CallBackFunc)
@@ -278,7 +285,9 @@ type sessionResetRun struct {
 // active at entry. The count covers all goroutines, not just the caller.
 // Later count changes do not change this call's decision to wait. Reset does
 // not return failures; the worker logs them. Use TryReset or ResetAsync when
-// the caller needs the result before reusing the session.
+// the caller needs the result before reusing the session. On a UDP_ENDPOINT,
+// reset closes the shared packet listener and terminates the endpoint
+// (PacketConn reads return net.ErrClosed), so the endpoint cannot be reused.
 func (s *session) Reset() {
 	async := s.callbackDepth.Load() > 0
 	result := s.ResetAsync()
@@ -299,7 +308,8 @@ func (s *session) TryReset() error {
 // ResetAsync requests cleanup without waiting. Pending requests share one
 // worker, but each gets a channel containing its own result (nil on success),
 // followed by closure. Callbacks must return without waiting for that result.
-// Stop starting new operations before awaiting completion and reusing a session.
+// Stop starting new operations before awaiting completion and reusing a session;
+// on a UDP_ENDPOINT, reset also stops the endpoint and closes its shared PacketConn.
 func (s *session) ResetAsync() <-chan error {
 	s.resetLock.Lock()
 	defer s.resetLock.Unlock()

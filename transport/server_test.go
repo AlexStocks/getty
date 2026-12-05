@@ -1012,8 +1012,25 @@ func assertUDPEndpointClosed(t *testing.T, srv Server) {
 	}
 
 	pc := srv.(PacketServer).PacketConn()
-	_ = pc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if _, _, err := pc.ReadFrom(make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
+	buf := make([]byte, 16)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatal("packet listener did not close before shutdown deadline")
+		}
+		readTimeout := 50 * time.Millisecond
+		if remaining < readTimeout {
+			readTimeout = remaining
+		}
+		_ = pc.SetReadDeadline(time.Now().Add(readTimeout))
+		_, _, err := pc.ReadFrom(buf)
+		if errors.Is(err, net.ErrClosed) {
+			break
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			continue
+		}
 		t.Fatalf("packet listener read returned %v, want net.ErrClosed", err)
 	}
 
