@@ -211,11 +211,18 @@ func TestPeerFINProducesEOF(t *testing.T) {
 }
 
 func TestPeerRSTProducesNonEOFError(t *testing.T) {
-	cut := newNetCutServer(t, netCutRST)
-	conn := cut.Dial(t)
-	cut.WaitForAccepts(t, 1)
+	// Finish dialing before the peer sends a reset, so this checks the
+	// established connection's read error instead of racing with Dial.
+	client, peer := newTCPConnPair(t)
+	peerConn := peer.conn.(*net.TCPConn)
+	if err := peerConn.SetLinger(0); err != nil {
+		t.Fatalf("set zero linger for peer RST: %v", err)
+	}
+	if err := peerConn.Close(); err != nil {
+		t.Fatalf("close peer connection: %v", err)
+	}
 
-	err := readPeerCloseError(t, conn)
+	err := readPeerCloseError(t, client.conn.(*net.TCPConn))
 	t.Logf("peer RST read error: %v", err)
 	if err == nil {
 		t.Fatal("peer RST read returned nil error, want a reset error")
@@ -225,12 +232,6 @@ func TestPeerRSTProducesNonEOFError(t *testing.T) {
 	}
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("peer RST read timed out without a reset: %v", err)
-	}
-	if got := cut.AcceptCount(); got != 1 {
-		t.Fatalf("accept count = %d, want 1", got)
-	}
-	if err := cut.Err(); err != nil {
-		t.Fatalf("fixture error: %v", err)
 	}
 }
 
