@@ -811,6 +811,10 @@ var buffersScratchPool = sync.Pool{
 
 // tcp connection write
 func (t *gettyTCPConn) Send(pkg any) (int, error) {
+	return t.send(pkg, true)
+}
+
+func (t *gettyTCPConn) send(pkg any, countPkg bool) (int, error) {
 	var (
 		err         error
 		currentTime time.Time
@@ -883,7 +887,9 @@ func (t *gettyTCPConn) Send(pkg any) (int, error) {
 		}
 		if err == nil {
 			t.writeBytes.Add((uint32)(lg))
-			t.writePkgNum.Add((uint32)(len(buffers)))
+			if countPkg {
+				t.writePkgNum.Add((uint32)(len(buffers)))
+			}
 		}
 		if log.IsDebugEnabled() {
 			log.Debugf("localAddr: %s, remoteAddr:%s, length:%d, err:%v",
@@ -896,7 +902,9 @@ func (t *gettyTCPConn) Send(pkg any) (int, error) {
 		length, err = writer.Write(p)
 		if err == nil {
 			t.writeBytes.Add((uint32)(len(p)))
-			t.writePkgNum.Add(1)
+			if countPkg {
+				t.writePkgNum.Add(1)
+			}
 		}
 		if log.IsDebugEnabled() {
 			log.Debugf("localAddr: %s, remoteAddr:%s, length:%d, err:%v",
