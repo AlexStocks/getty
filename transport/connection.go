@@ -617,9 +617,9 @@ func (r *codecPollingReader) fill() error {
 // transport that cannot be retried surfaces an error, which the codec latches
 // and codecIOError turns into ErrCodecStreamBroken.
 //
-// A partial conn.Write on timeout is resumed from the exact position, which is
-// only safe because this layer owns the byte position - callers above the
-// codec could never retry a partial write without desynchronizing the stream.
+// For a retryable plain TCP timeout, writing resumes at the exact byte where
+// the last attempt stopped. This layer owns that position. A TLS write timeout
+// ends the send even if some bytes were written.
 type codecPollingWriter struct {
 	t *gettyTCPConn
 }
@@ -662,6 +662,7 @@ func (w *codecPollingWriter) Write(p []byte) (int, error) {
 		}
 		// 包装连接可能隐藏 TLS 类型。新期限尚未到达就再次返回零字节超时，
 		// 表明此次超时并非由本轮期限触发，继续轮询可能导致空转。
+		// 未设置写期限时 deadline 为零，不使用此时间判断。
 		if n == 0 && time.Now().Before(deadline) {
 			return written, err
 		}
