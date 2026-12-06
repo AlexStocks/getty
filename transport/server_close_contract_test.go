@@ -107,7 +107,6 @@ func TestServerCloseStartupTransports(t *testing.T) {
 	returned := make(chan struct{})
 	release := make(chan struct{})
 	exited := make(chan struct{})
-	opened := make(chan struct{})
 	closed := make(chan struct{})
 	sessions := make(chan Session, 1)
 	var opens atomic.Int32
@@ -127,7 +126,6 @@ func TestServerCloseStartupTransports(t *testing.T) {
 		closed: closed,
 		onOpen: func() error {
 			opens.Add(1)
-			close(opened)
 			if phase == "open" {
 				hook()
 			}
@@ -218,25 +216,17 @@ func TestServerCloseStartupTransports(t *testing.T) {
 		defer func() { _ = tcp.Close() }()
 		assertPeerClosed(t, tcp, "Server.Close during initialization")
 	}
-	if protocol == "TCP" || protocol == "UDP" {
-		if phase == "new-session" {
-			waitForReset(t, closeCallbackDone)
-			ss.grWG.Wait()
-			ss.lifecycle.wait()
-			if !ss.IsClosed() || ss.Conn() != nil || closeCalls.Load() != 1 {
-				t.Fatal("interrupted initialization did not clean up the session exactly once")
-			}
-			if opens.Load() != 0 {
-				t.Fatal("OnOpen started after NewSessionCallback closed the server")
-			}
+	if phase == "new-session" {
+		waitForReset(t, closeCallbackDone)
+		ss.grWG.Wait()
+		ss.lifecycle.wait()
+		if !ss.IsClosed() || ss.Conn() != nil || closeCalls.Load() != 1 {
+			t.Fatal("interrupted initialization did not clean up the session exactly once")
 		}
-		if phase == "open" {
-			waitForReset(t, closed)
-			ss.grWG.Wait()
-			ss.lifecycle.wait()
+		if opens.Load() != 0 {
+			t.Fatal("OnOpen started after NewSessionCallback closed the server")
 		}
 	} else {
-		waitForReset(t, opened)
 		waitForReset(t, closed)
 		ss.grWG.Wait()
 		ss.lifecycle.wait()

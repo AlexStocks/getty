@@ -469,7 +469,9 @@ For WS/WSS, `Server.Close()` gives HTTP requests one second to finish, then
 force-closes any remaining HTTP connections. Upgraded WebSocket connections get a
 best-effort Close frame within an additional one-second budget. The server then
 closes their transports directly to avoid waiting for TLS close_notify writes.
-Session callbacks may finish asynchronously.
+Session callbacks may finish asynchronously. If shutdown interrupts
+`NewSessionCallback`, the session is cleaned up when the callback returns.
+Concurrent `Close()` calls may return while the first call finishes shutdown.
 
 #### Event Loop
 

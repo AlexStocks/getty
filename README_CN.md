@@ -459,7 +459,9 @@ listener backlog 中等待，而不是各自占用一个 goroutine 和一个文�
 
 对于 WS/WSS，`Server.Close()` 给 HTTP 请求一秒钟完成处理，随后强制关闭剩余的
 HTTP 连接。服务器另有一秒钟向已升级的 WebSocket 连接尽力发送 Close 帧，之后直接
-关闭传输层，以免等待写入 TLS close_notify。会话回调可以异步完成。
+关闭传输层，以免等待写入 TLS close_notify。会话回调可以异步完成。若关闭发生在
+`NewSessionCallback` 期间，回调返回后会清理会话。并发调用 `Close()` 时，
+后续调用可能会在首次调用完成关闭前返回。
 
 #### 事件循环
 
