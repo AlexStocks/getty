@@ -1022,6 +1022,42 @@ func TestTCPRejectedSessionsDoNotBackOffAccept(t *testing.T) {
 	}
 }
 
+func TestTCPStartupRejectionsShareLogLimiter(t *testing.T) {
+	capture := &logLineRecorder{}
+	previousLogger := logutil.GetLogger()
+	logutil.SetLogger(capture)
+	defer logutil.SetLogger(previousLogger)
+
+	srv := newServer(TCP_SERVER, WithServerTlsHandshakeTimeout(time.Millisecond))
+	defer srv.Close()
+	srv.rejections.interval = time.Hour
+
+	rejected := func(Session) error { return errors.New("callback rejection") }
+	for i := range 3 {
+		local, remote := net.Pipe()
+		var conn net.Conn = &startupDistinctAddrConn{Conn: local}
+		if i < 2 {
+			conn = tls.Server(conn, &tls.Config{})
+		}
+		_, err := srv.startSession(rejected, conn)
+		_ = local.Close()
+		_ = remote.Close()
+		if err == nil {
+			t.Fatal("expected startup failure")
+		}
+	}
+
+	var reports []string
+	for _, line := range capture.snapshot() {
+		if strings.Contains(line, "rejected connection") {
+			reports = append(reports, line)
+		}
+	}
+	if len(reports) != 1 || !strings.Contains(reports[0], "TLS handshake") {
+		t.Fatalf("expected a single TLS rejection report, got %q", reports)
+	}
+}
+
 func TestRejectionLogLimiter(t *testing.T) {
 	var limiter rejectionLogLimiter
 	limiter.interval = time.Second

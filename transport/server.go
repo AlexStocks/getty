@@ -417,7 +417,7 @@ func (l *rejectionLogLimiter) allow(now time.Time) (suppressed, total int, ok bo
 	return suppressed, l.total, true
 }
 
-func (s *server) logSessionRejection(conn net.Conn, err error) {
+func (s *server) logStartupRejection(conn net.Conn, stage string, err error) {
 	if s.IsClosed() || errors.Is(err, errServerClosed) {
 		return
 	}
@@ -429,15 +429,15 @@ func (s *server) logSessionRejection(conn net.Conn, err error) {
 	message := err.Error()
 	if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
 		// Keep the stack in a separate, rate-limited diagnostic.
-		log.Debugf("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
+		log.Debugf("server{%s} rejected connection from %v (%s): %s", s.addr, conn.RemoteAddr(), stage, message)
 		message = message[:lineEnd]
 	}
 	if suppressed == 0 {
-		log.Infof("server{%s} rejected connection from %v: %s", s.addr, conn.RemoteAddr(), message)
+		log.Infof("server{%s} rejected connection from %v (%s): %s", s.addr, conn.RemoteAddr(), stage, message)
 		return
 	}
-	log.Infof("server{%s} rejected connection from %v: %s (+%d suppressed, %d total)",
-		s.addr, conn.RemoteAddr(), message, suppressed, total)
+	log.Infof("server{%s} rejected connection from %v (%s): %s (+%d suppressed, %d total since start)",
+		s.addr, conn.RemoteAddr(), stage, message, suppressed, total)
 }
 
 // accept accepts a connection, configures its session and runs session startup.
@@ -499,16 +499,14 @@ func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Ses
 		// it is blocking. A handshake started from another goroutine is also
 		// interrupted by doneCtx, so the shortened wait does not delay shutdown.
 		if err := s.invokeInitCallback(func() error { return s.handshakeSession(tlsConn) }); err != nil {
-			if !s.IsClosed() && !errors.Is(err, errServerClosed) {
-				log.Errorf("server{%s} TLS startup error: %v", s.addr, err)
-			}
+			s.logStartupRejection(conn, "TLS handshake", err)
 			return nil, err
 		}
 	}
 
 	ss := newTCPSession(conn, s)
 	if err := s.initSession(newSession, ss); err != nil {
-		s.logSessionRejection(conn, err)
+		s.logStartupRejection(conn, "session initialization", err)
 		return nil, err
 	}
 
