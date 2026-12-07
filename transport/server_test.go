@@ -948,6 +948,76 @@ func TestTCPAcceptBacksOffOnPersistentError(t *testing.T) {
 		"the accept loop made %d Accept calls in 300ms: a persistent non-timeout error is not backed off", calls)
 }
 
+// selfConnectAfterErrorsListener establishes listener backoff before accepting
+// a self-connect. Its real listener is used for all subsequent accepts.
+type selfConnectAfterErrorsListener struct {
+	net.Listener
+	failures      int
+	selfConnect   *selfConnectConn
+	selfConnectAt chan time.Time
+}
+
+func (l *selfConnectAfterErrorsListener) Accept() (net.Conn, error) {
+	if l.failures > 0 {
+		l.failures--
+		return nil, persistentAcceptError{}
+	}
+	if l.selfConnect != nil {
+		conn := l.selfConnect
+		l.selfConnect = nil
+		l.selfConnectAt <- time.Now()
+		return conn, nil
+	}
+	return l.Listener.Accept()
+}
+
+func TestTCPSelfConnectResetsAcceptBackoff(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	// Queue the real client before starting the loop so dialing time is excluded
+	// from the measurement. Nine listener errors raise the backoff to one second.
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	selfConnect := &selfConnectConn{addr: listener.Addr()}
+	selfConnectAt := make(chan time.Time, 1)
+	srv := newServer(TCP_SERVER, WithLocalAddress(listener.Addr().String()))
+	srv.streamListener = &selfConnectAfterErrorsListener{
+		Listener: listener, failures: 9, selfConnect: selfConnect, selfConnectAt: selfConnectAt,
+	}
+	opened := make(chan struct{})
+	srv.runTCPEventLoop(func(ss Session) error {
+		ss.SetPkgHandler(callbackProbeReadWriter{})
+		ss.SetEventListener(&openSignalListener{opened: opened})
+		return nil
+	})
+	defer srv.Close()
+
+	var start time.Time
+	select {
+	case start = <-selfConnectAt:
+	case <-time.After(10 * time.Second):
+		t.Fatal("accept loop never reached the self-connect")
+	}
+	select {
+	case <-opened:
+		if elapsed := time.Since(start); elapsed >= 750*time.Millisecond {
+			t.Fatalf("the valid connection opened %v after the self-connect, want no inherited backoff", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("accept loop never opened the valid connection")
+	}
+	if !selfConnect.closed {
+		t.Fatal("accept loop left the self-connect open")
+	}
+}
+
 // TestTCPRejectedSessionsDoNotBackOffAccept is the regression test for #192.
 // NewSessionCallback rejections belong to one accepted connection, not to the
 // listener, so they must not make the next valid client wait through #130's
