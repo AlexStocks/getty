@@ -85,6 +85,17 @@ func (cut *netCutServer) acceptLoop() {
 			return
 		}
 
+		// Wait for the client's readiness byte before terminating the
+		// connection. Resetting immediately after accept races the client's
+		// connect(): the RST can arrive before connect() returns, so Dial
+		// itself fails with ECONNRESET instead of exercising the read path.
+		if err := conn.SetReadDeadline(time.Now().Add(netCutWaitTimeout)); err != nil {
+			cut.recordError(fmt.Errorf("set client readiness deadline: %w", err))
+		}
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
+			cut.recordError(fmt.Errorf("read client readiness byte: %w", err))
+		}
+
 		if cut.mode == netCutRST {
 			if err := conn.SetLinger(0); err != nil {
 				cut.recordError(fmt.Errorf("set zero linger for peer RST: %w", err))
@@ -127,6 +138,12 @@ func (cut *netCutServer) Dial(t *testing.T) *net.TCPConn {
 	if !ok {
 		_ = conn.Close()
 		t.Fatalf("net cut connection has type %T, want *net.TCPConn", conn)
+	}
+	// Signal that connect() has returned so the fixture only cuts a
+	// connection the client already owns.
+	if _, err := tcpConn.Write([]byte{0}); err != nil {
+		_ = tcpConn.Close()
+		t.Fatalf("signal connection readiness at %s: %v", cut.Addr(), err)
 	}
 	t.Cleanup(func() { _ = tcpConn.Close() })
 	return tcpConn
