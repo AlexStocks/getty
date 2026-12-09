@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/http"
 	"os"
@@ -774,6 +775,27 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 	ss.(*session).run()
 }
 
+// gettyErrorLogWriter forwards what an http.Server writes to its ErrorLog to the
+// getty logger, so those lines honour SetLogger instead of going to the
+// standard logger.
+type gettyErrorLogWriter struct{}
+
+func (gettyErrorLogWriter) Write(p []byte) (int, error) {
+	log.Error(strings.TrimRight(string(p), "\n"))
+	return len(p), nil
+}
+
+// newHTTPServer builds the http.Server behind a ws or wss server.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:     addr,
+		Handler:  handler,
+		ErrorLog: stdlog.New(gettyErrorLogWriter{}, "", 0),
+		// ReadTimeout:    server.HTTPTimeout,
+		// WriteTimeout:   server.HTTPTimeout,
+	}
+}
+
 // runWSEventLoop serve websocket client request
 // @newSession: new websocket connection callback
 func (s *server) runWSEventLoop(newSession NewSessionCallback) {
@@ -789,12 +811,7 @@ func (s *server) runWSEventLoop(newSession NewSessionCallback) {
 		)
 		handler = newWSHandler(s, newSession)
 		handler.HandleFunc(s.path, handler.serveWSRequest)
-		server = &http.Server{
-			Addr:    s.addr,
-			Handler: handler,
-			// ReadTimeout:    server.HTTPTimeout,
-			// WriteTimeout:   server.HTTPTimeout,
-		}
+		server = newHTTPServer(s.addr, handler)
 		s.lock.Lock()
 		s.server = server
 		s.lock.Unlock()
@@ -861,12 +878,7 @@ func (s *server) runWSSEventLoop(newSession NewSessionCallback, config *tls.Conf
 
 		handler = newWSHandler(s, newSession)
 		handler.HandleFunc(s.path, handler.serveWSRequest)
-		server = &http.Server{
-			Addr:    s.addr,
-			Handler: handler,
-			// ReadTimeout:    server.HTTPTimeout,
-			// WriteTimeout:   server.HTTPTimeout,
-		}
+		server = newHTTPServer(s.addr, handler)
 		server.SetKeepAlivesEnabled(true)
 		s.lock.Lock()
 		s.server = server
