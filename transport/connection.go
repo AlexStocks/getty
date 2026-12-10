@@ -107,7 +107,8 @@ type Connection interface {
 	WriteTimeout() time.Duration
 	// SetWriteTimeout sets deadline for the future write calls.
 	SetWriteTimeout(time.Duration)
-	// Send pkg data to peer
+	// Send writes pkg data to the peer. On TCP sessions, a [][]byte batch
+	// stays contiguous relative to other session writes.
 	Send(any) (int, error)
 	// CloseConn close connection
 	CloseConn(int)
@@ -228,6 +229,8 @@ type gettyTCPConn struct {
 	writer        io.Writer
 	conn          net.Conn // immutable after construction, closed via closeOnce
 	closeOnce     sync.Once
+	// rawWriteMu serializes uncompressed writes that lack the TCP vector-write lock.
+	rawWriteMu sync.Mutex
 	// codecBroken is set once a codec read/write failed in the middle of the
 	// stream. Written by the read goroutine and read by writer goroutines, so
 	// it has to be atomic. Once set, recv/Send fail fast: touching the codec
@@ -809,111 +812,107 @@ var buffersScratchPool = sync.Pool{
 	},
 }
 
-// tcp connection write
+// Send writes a single payload or a batch to the TCP connection.
 func (t *gettyTCPConn) Send(pkg any) (int, error) {
 	return t.send(pkg, true)
 }
 
 func (t *gettyTCPConn) send(pkg any, countPkg bool) (int, error) {
-	var (
-		err         error
-		currentTime time.Time
-		ok          bool
-		p           []byte
-		length      int
-		lg          int64
-	)
-
 	if t.codecBroken.Load() {
 		return 0, perrors.WithStack(ErrCodecStreamBroken)
 	}
 
 	writer, codecEnabled := t.beginSend()
-
-	// A raw conn arms the write deadline here, so SetWriteTimeout - and the
-	// per-call WritePkg(pkg, timeout) - actually bounds a write to a stalled
-	// peer. On a codec stream the deadlines are owned by codecPollingWriter
-	// underneath the codec (wTimeout is its poll interval there), which
-	// distinguishes a slow-but-progressing peer from one that stopped reading.
-	if !codecEnabled && t.wTimeout.Load() > 0 {
-		// Set Deadline every time, since golang has fixed the performance issue
-		// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
-		currentTime = time.Now()
-		if err = t.conn.SetWriteDeadline(currentTime.Add(t.wTimeout.Load())); err != nil {
+	n, attempted, err := t.writePackage(pkg, writer, codecEnabled)
+	if !attempted {
+		if err != nil {
 			return 0, perrors.WithStack(err)
 		}
-		t.wLastDeadline.Store(currentTime.UnixNano())
+		return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg)
 	}
 
-	if buffers, ok := pkg.([][]byte); ok {
-		// #102: when a codec is installed the [][]byte path must go through
-		// t.writer (the codec writer), otherwise it writes raw frames directly
-		// to t.conn and the peer receives a corrupt mix of coded and raw data.
-		if !codecEnabled {
-			// only a raw conn here, so writev the whole batch in one syscall.
-			//
-			// net.Buffers.WriteTo consumes the slice it is given: its consume()
-			// nils out each element inside the *caller's* backing array
-			// (net/net.go), so handing it the caller's own batch means a caller
-			// that reuses it writes nothing from the second call on, and gets
-			// (0, nil) back. Copy the slice headers into scratch space so only
-			// this connection's copy is consumed; the payloads are still written
-			// by reference.
-			scratch := buffersScratchPool.Get().(*[][]byte)
-			*scratch = append((*scratch)[:0], buffers...)
-			netBuf := net.Buffers(*scratch)
-			lg, err = netBuf.WriteTo(t.conn)
-			// consume() nils only the headers it wrote, so a partial write leaves
-			// the rest pointing at the caller's payloads. Clear every slot before
-			// the pool keeps the entry: a pooled scratch slice must not retain
-			// references to caller data until its next use.
-			slots := (*scratch)[:cap(*scratch)]
-			for i := range slots {
-				slots[i] = nil
-			}
-			*scratch = (*scratch)[:0]
-			buffersScratchPool.Put(scratch)
-		} else if bw, ok := writer.(buffersWriter); ok {
-			lg, err = bw.WriteBuffers(buffers)
-		} else {
-			for _, b := range buffers {
-				var n int
-				n, err = writer.Write(b)
-				if err != nil {
-					break
-				}
-				lg += int64(n)
-			}
-		}
-		if err == nil {
-			t.writeBytes.Add((uint32)(lg))
+	if err == nil {
+		switch p := pkg.(type) {
+		case [][]byte:
+			t.writeBytes.Add(uint32(n))
 			if countPkg {
-				t.writePkgNum.Add((uint32)(len(buffers)))
+				t.writePkgNum.Add(uint32(len(p)))
 			}
-		}
-		if log.IsDebugEnabled() {
-			log.Debugf("localAddr: %s, remoteAddr:%s, length:%d, err:%v",
-				t.conn.LocalAddr(), t.conn.RemoteAddr(), lg, err)
-		}
-		return int(lg), t.codecIOError(err)
-	}
-
-	if p, ok = pkg.([]byte); ok {
-		length, err = writer.Write(p)
-		if err == nil {
-			t.writeBytes.Add((uint32)(len(p)))
+		case []byte:
+			t.writeBytes.Add(uint32(len(p)))
 			if countPkg {
 				t.writePkgNum.Add(1)
 			}
 		}
-		if log.IsDebugEnabled() {
-			log.Debugf("localAddr: %s, remoteAddr:%s, length:%d, err:%v",
-				t.conn.LocalAddr(), t.conn.RemoteAddr(), length, err)
+	}
+	if log.IsDebugEnabled() {
+		log.Debugf("localAddr: %s, remoteAddr:%s, length:%d, err:%v",
+			t.conn.LocalAddr(), t.conn.RemoteAddr(), n, err)
+	}
+	return n, t.codecIOError(err)
+}
+
+func supportsTCPVectorWrite(conn net.Conn) bool {
+	_, directTCP := conn.(*net.TCPConn)
+	return tcpHasVectorWrite && directTCP
+}
+
+// writePackage keeps the deadline and the entire write in the same critical
+// section on raw fallback connections. attempted distinguishes a write result
+// from a deadline failure or an unsupported package type.
+func (t *gettyTCPConn) writePackage(pkg any, writer io.Writer, codecEnabled bool) (n int, attempted bool, err error) {
+	if !codecEnabled {
+		// Where net serializes Write and vector writes, direct TCP already
+		// has batch protection. Serialize the per-buffer fallback here.
+		if !supportsTCPVectorWrite(t.conn) {
+			t.rawWriteMu.Lock()
+			defer t.rawWriteMu.Unlock()
 		}
-		return length, t.codecIOError(err)
+		// A codec stream manages its deadlines in codecPollingWriter.
+		if timeout := t.wTimeout.Load(); timeout > 0 {
+			now := time.Now()
+			if err := t.conn.SetWriteDeadline(now.Add(timeout)); err != nil {
+				return 0, false, err
+			}
+			t.wLastDeadline.Store(now.UnixNano())
+		}
 	}
 
-	return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg)
+	switch p := pkg.(type) {
+	case [][]byte:
+		if !codecEnabled {
+			// net.Buffers consumes slice headers. Give it a pooled copy so the
+			// caller can reuse the batch without copying the payloads.
+			scratch := buffersScratchPool.Get().(*[][]byte)
+			*scratch = append((*scratch)[:0], p...)
+			buffers := net.Buffers(*scratch)
+			n, err := buffers.WriteTo(t.conn)
+			// Clear even the headers left unconsumed by a failed write.
+			clear((*scratch)[:cap(*scratch)])
+			*scratch = (*scratch)[:0]
+			buffersScratchPool.Put(scratch)
+			return int(n), true, err
+		}
+		// All data on a codec stream must go through its writer (#102).
+		if bw, ok := writer.(buffersWriter); ok {
+			n, err := bw.WriteBuffers(p)
+			return int(n), true, err
+		}
+		var total int
+		for _, b := range p {
+			n, err := writer.Write(b)
+			if err != nil {
+				return total, true, err
+			}
+			total += n
+		}
+		return total, true, nil
+	case []byte:
+		n, err := writer.Write(p)
+		return n, true, err
+	default:
+		return 0, false, nil
+	}
 }
 
 // close tcp connection
