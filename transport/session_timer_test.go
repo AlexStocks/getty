@@ -77,11 +77,57 @@ func waitUntil(timeout time.Duration, cond func() bool) bool {
 }
 
 // stoppedTimerWheel returns a wheel whose AddTimer always fails with
-// gxtime.ErrTimeChannelClosed, the way a refused heartbeat looks to run().
+// gxtime.ErrTimeChannelClosed. run() does not retry that error, so it covers
+// only the stopped-wheel branch; a busy wheel refuses with errQueueFull.
 func stoppedTimerWheel() *gxtime.TimerWheel {
 	wheel := gxtime.NewTimerWheel()
 	wheel.Stop()
 	return wheel
+}
+
+// privateTimerWheel returns a running wheel that is stopped at test cleanup.
+// (TimerWheel.Close hangs after Stop, so it is never called.)
+func privateTimerWheel(t *testing.T) *gxtime.TimerWheel {
+	wheel := gxtime.NewTimerWheel()
+	t.Cleanup(wheel.Stop)
+	return wheel
+}
+
+// errQueueFull mirrors gost v1.15.1's error for a full timer action queue,
+// which it creates anew on every refusal.
+var errQueueFull = errors.New("timer queue is full, cannot enqueue action without blocking")
+
+// stubTimerWheel stands in for the heartbeat's timer wheel. The first refuse
+// calls of AddTimer (every call if refuse < 0) fail with err; the others go to
+// wheel, with the callback wrapped to count its firings. refusals counts every
+// failed call, including failures reported by wheel itself.
+type stubTimerWheel struct {
+	wheel  *gxtime.TimerWheel
+	refuse int32
+	err    error
+
+	attempts, refusals, fired atomic.Int32
+}
+
+func (w *stubTimerWheel) AddTimer(f gxtime.TimerFunc, typ gxtime.TimerType, period time.Duration, arg any) (*gxtime.Timer, error) {
+	if n := w.attempts.Add(1); w.refuse < 0 || n <= w.refuse {
+		w.refusals.Add(1)
+		return nil, w.err
+	}
+	timer, err := w.wheel.AddTimer(func(id gxtime.TimerID, now time.Time, arg any) error {
+		w.fired.Add(1)
+		return f(id, now, arg)
+	}, typ, period, arg)
+	if err != nil {
+		w.refusals.Add(1)
+	}
+	return timer, err
+}
+
+// alwaysQueueFull refuses every heartbeat the way a saturated wheel does, so
+// run() retries until heartbeatRetryDelays is exhausted.
+func alwaysQueueFull() *stubTimerWheel {
+	return &stubTimerWheel{refuse: -1, err: errQueueFull}
 }
 
 // drainTimerWheel returns once w has applied every action enqueued before the
@@ -165,24 +211,17 @@ func TestHeartbeatStopsAfterClose(t *testing.T) {
 	}
 }
 
-// TestSessionRunCloseConcurrentlyOnDefaultWheel starts and closes many sessions
-// at once against the shared timer wheel. Bursts like this fill the wheel's
-// non-blocking action queue, so some AddTimer and Timer.Stop calls are refused
-// (#189). run() must not panic, and every heartbeat must leave the wheel.
-func TestSessionRunCloseConcurrentlyOnDefaultWheel(t *testing.T) {
+// TestSessionRunCloseConcurrently starts and closes many sessions at once on a
+// private timer wheel. Bursts like this fill the wheel's non-blocking action
+// queue, so some AddTimer and Timer.Stop calls are refused (#189). run() must
+// not panic, every session must get OnClose, and no heartbeat may keep firing
+// once its session is closed, even when its delete was dropped.
+func TestSessionRunCloseConcurrently(t *testing.T) {
 	const (
 		sessions = 2000
 		period   = 50 * time.Millisecond
 	)
-	// Let timers left by earlier tests settle before taking the baseline.
-	drainTimerWheel(t, defaultTimerWheel)
-	waitUntil(time.Second, func() bool {
-		n := defaultTimerWheel.TimerNumber()
-		time.Sleep(period)
-		return defaultTimerWheel.TimerNumber() == n
-	})
-	before := defaultTimerWheel.TimerNumber()
-
+	wheel := &stubTimerWheel{wheel: privateTimerWheel(t)}
 	clt := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"), WithConnectionNumber(1))
 	listener := &countingEventListener{}
 	peers := make([]net.Conn, 0, sessions)
@@ -197,6 +236,7 @@ func TestSessionRunCloseConcurrentlyOnDefaultWheel(t *testing.T) {
 		// A short period lets a heartbeat whose delete was dropped notice the
 		// closed lifecycle and leave the wheel within the test.
 		ss.SetCronPeriod(int(period / time.Millisecond))
+		ss.timerWheel = wheel
 		ready = append(ready, ss)
 	}
 	defer func() {
@@ -235,57 +275,60 @@ func TestSessionRunCloseConcurrentlyOnDefaultWheel(t *testing.T) {
 	if n := panics.Load(); n != 0 {
 		t.Fatalf("run() panicked in %d of %d sessions, first: %v", n, sessions, firstPanic.Load())
 	}
-	// Every AddTimer and Stop was enqueued before wg.Wait returned. Once the
-	// wheel has applied them, only heartbeats whose delete was dropped remain,
-	// and each leaves at its next firing, one period later.
-	drainTimerWheel(t, defaultTimerWheel)
-	if !waitUntil(3*time.Second, func() bool { return defaultTimerWheel.TimerNumber() == before }) {
-		t.Fatalf("default timer wheel holds %d timers after all sessions closed, want %d",
-			defaultTimerWheel.TimerNumber(), before)
-	}
-	// A heartbeat that re-arms would show up again within a period.
-	for end := time.Now().Add(3 * period); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
-		if n := defaultTimerWheel.TimerNumber(); n != before {
-			t.Fatalf("default timer wheel count moved to %d after settling at %d", n, before)
-		}
-	}
 	if !waitUntil(3*time.Second, func() bool { return int(listener.closes.Load()) == sessions }) {
 		t.Fatalf("OnClose delivered %d times, want %d", int(listener.closes.Load()), sessions)
 	}
-	t.Logf("%d of %d sessions closed as failed starts after AddTimer retries", listener.errs.Load(), sessions)
+	if wheel.refusals.Load() == 0 {
+		t.Skip("the burst never filled the timer wheel's action queue on this machine; nothing to check")
+	}
+
+	// Every AddTimer and Stop was enqueued before wg.Wait returned. Once the
+	// wheel has applied them, a heartbeat whose delete was dropped fires once
+	// more within a period, sees its lifecycle closed and leaves the wheel.
+	// The gxtime.TimerNumber count is not used: gost decrements it twice when
+	// such a node's late delete arrives, so it can read low.
+	drainTimerWheel(t, wheel.wheel)
+	time.Sleep(2 * period)
+	fired := wheel.fired.Load()
+	time.Sleep(4 * period)
+	if n := wheel.fired.Load() - fired; n != 0 {
+		t.Fatalf("heartbeats of closed sessions fired %d times after the wheel settled", n)
+	}
+	t.Logf("%d AddTimer refusals; %d of %d sessions closed as failed starts after retries",
+		wheel.refusals.Load(), listener.errs.Load(), sessions)
 }
 
-// startRefusedSession runs ss with a wheel that refuses its heartbeat on a
-// goroutine registered in srv.wg, as runTCPEventLoop registers the accept
-// goroutine, and fails the test if run does not return. A peer write is left
-// pending: only a read loop could consume it.
-func startRefusedSession(t *testing.T, srv *server, ss *session, peer net.Conn) <-chan error {
+// startRefusedSession runs ss with wheel as its heartbeat wheel on a goroutine
+// registered in srv.wg, as the server registers its event-loop goroutines, and
+// fails the test if run does not return. A peer write is left pending: only a
+// read loop could consume it.
+func startRefusedSession(t *testing.T, srv *server, ss *session, peer net.Conn, wheel heartbeatTimerWheel) (writeErr <-chan error, runErr error) {
 	t.Helper()
-	ss.timerWheel = stoppedTimerWheel()
-	writeErr := make(chan error, 1)
+	ss.timerWheel = wheel
+	written := make(chan error, 1)
 	go func() {
 		_, err := peer.Write([]byte("frame"))
-		writeErr <- err
+		written <- err
 	}()
 
 	srv.wg.Add(1)
-	runDone := make(chan struct{})
+	runDone := make(chan error, 1)
 	go func() {
 		defer srv.wg.Done()
-		defer close(runDone)
 		defer func() {
 			if r := recover(); r != nil {
 				t.Errorf("run panicked: %v", r)
+				runDone <- nil
 			}
 		}()
-		_ = ss.run()
+		runDone <- ss.run()
 	}()
 	select {
-	case <-runDone:
+	case runErr = <-runDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("run() did not return: a failure callback is blocked on the goroutine running run()")
 	}
-	return writeErr
+	return written, runErr
 }
 
 // requireFailedStart checks the end state of a session whose heartbeat was
@@ -322,27 +365,103 @@ func requireFailedStart(t *testing.T, ss *session, listener *countingEventListen
 	requirePeerEOF(t, peer)
 }
 
-// TestSessionRunClosesWhenHeartbeatTimerRefused checks the path where the wheel
-// never accepts the heartbeat timer: run() must not panic, and the session must
-// end as a failed start with OnError and OnClose after the successful OnOpen.
-func TestSessionRunClosesWhenHeartbeatTimerRefused(t *testing.T) {
-	srv := newServer(TCP_SERVER)
+// newRefusalTestSession returns a TCP server session over a net.Pipe and the
+// peer end, which is closed at test cleanup.
+func newRefusalTestSession(t *testing.T, srv *server, listener *countingEventListener) (*session, net.Conn) {
 	a, b := net.Pipe()
-	defer func() { _ = b.Close() }()
+	t.Cleanup(func() { _ = b.Close() })
 	ss := newTCPSession(a, srv).(*session)
-	listener := &countingEventListener{}
 	ss.SetEventListener(listener)
 	ss.SetReader(wholeFrameReader{})
 	ss.SetWriter(wholeBufferReadWriter{})
+	return ss, b
+}
 
-	writeErr := startRefusedSession(t, srv, ss, b)
-	requireFailedStart(t, ss, listener, b, writeErr)
+// TestHeartbeatRetriesQueueFull covers the production failure mode: the wheel
+// refuses the heartbeat a few times because its queue is full, then accepts.
+// The session must start normally, with no failure events.
+func TestHeartbeatRetriesQueueFull(t *testing.T) {
+	for _, refuse := range []int32{1, int32(len(heartbeatRetryDelays))} {
+		t.Run(fmt.Sprintf("refused%d", refuse), func(t *testing.T) {
+			srv := newServer(TCP_SERVER)
+			listener := &countingEventListener{}
+			ss, peer := newRefusalTestSession(t, srv, listener)
+			ss.SetCronPeriod(20)
+			wheel := &stubTimerWheel{wheel: privateTimerWheel(t), refuse: refuse, err: errQueueFull}
+
+			writeErr, runErr := startRefusedSession(t, srv, ss, peer, wheel)
+			defer func() {
+				ss.Close()
+				_ = peer.Close()
+				waitSessionGoroutines(t, ss)
+			}()
+			if runErr != nil {
+				t.Fatalf("run() = %v, want nil", runErr)
+			}
+			if got, want := wheel.attempts.Load(), refuse+1; got != want {
+				t.Fatalf("AddTimer attempts = %d, want %d", got, want)
+			}
+			if ss.IsClosed() || ss.heartbeatTimer == nil {
+				t.Fatalf("session closed=%v heartbeatTimer=%v, want an open session with a heartbeat", ss.IsClosed(), ss.heartbeatTimer)
+			}
+			select {
+			case err := <-writeErr:
+				if err != nil {
+					t.Fatalf("peer write = %v, want it consumed by the read loop", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("read loop did not consume the peer write")
+			}
+			if !waitUntil(2*time.Second, func() bool { return listener.msgs.Load() == 1 && wheel.fired.Load() > 0 }) {
+				t.Fatalf("OnMessage=%d heartbeat firings=%d, want 1 and > 0", listener.msgs.Load(), wheel.fired.Load())
+			}
+			if opens, errs, closes := listener.counts(); opens != 1 || errs != 0 || closes != 0 {
+				t.Fatalf("OnOpen/OnError/OnClose = %d/%d/%d, want 1/0/0", opens, errs, closes)
+			}
+		})
+	}
+}
+
+// TestHeartbeatRetryExhaustedFailsStart covers a wheel that stays full through
+// every retry: the session must end as a failed start and run() must say so.
+func TestHeartbeatRetryExhaustedFailsStart(t *testing.T) {
+	srv := newServer(TCP_SERVER)
+	listener := &countingEventListener{}
+	ss, peer := newRefusalTestSession(t, srv, listener)
+	wheel := alwaysQueueFull()
+
+	writeErr, runErr := startRefusedSession(t, srv, ss, peer, wheel)
+	if !errors.Is(runErr, errQueueFull) {
+		t.Fatalf("run() = %v, want the queue-full error", runErr)
+	}
+	if got, want := wheel.attempts.Load(), int32(1+len(heartbeatRetryDelays)); got != want {
+		t.Fatalf("AddTimer attempts = %d, want %d", got, want)
+	}
+	requireFailedStart(t, ss, listener, peer, writeErr)
+}
+
+// TestHeartbeatStoppedWheelFailsWithoutRetry covers a stopped wheel, which can
+// never accept the heartbeat: no retry, and the session ends as a failed start.
+func TestHeartbeatStoppedWheelFailsWithoutRetry(t *testing.T) {
+	srv := newServer(TCP_SERVER)
+	listener := &countingEventListener{}
+	ss, peer := newRefusalTestSession(t, srv, listener)
+	wheel := &stubTimerWheel{wheel: stoppedTimerWheel()}
+
+	writeErr, runErr := startRefusedSession(t, srv, ss, peer, wheel)
+	if !errors.Is(runErr, gxtime.ErrTimeChannelClosed) {
+		t.Fatalf("run() = %v, want %v", runErr, gxtime.ErrTimeChannelClosed)
+	}
+	if got := wheel.attempts.Load(); got != 1 {
+		t.Fatalf("AddTimer attempts = %d, want 1", got)
+	}
+	requireFailedStart(t, ss, listener, peer, writeErr)
 }
 
 // TestHeartbeatRefusedCallbacksCanCloseServer covers failure callbacks that
-// close the server. On a TCP server run() executes on the accept goroutine,
-// which srv.wg counts, and Server.Close waits for srv.wg. If OnError or OnClose
-// ran on that goroutine, Close would wait for itself forever (PR #206 review).
+// close the server. On a TCP server run() executes on a goroutine that srv.wg
+// counts, and Server.Close waits for srv.wg. If OnError or OnClose ran on that
+// goroutine, Close would wait for itself forever (PR #206 review).
 func TestHeartbeatRefusedCallbacksCanCloseServer(t *testing.T) {
 	cases := []struct {
 		name                  string
@@ -355,9 +474,6 @@ func TestHeartbeatRefusedCallbacksCanCloseServer(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newServer(TCP_SERVER)
-			a, b := net.Pipe()
-			defer func() { _ = b.Close() }()
-			ss := newTCPSession(a, srv).(*session)
 			listener := &countingEventListener{}
 			if tc.closeOnError {
 				listener.onError = srv.Close
@@ -365,12 +481,13 @@ func TestHeartbeatRefusedCallbacksCanCloseServer(t *testing.T) {
 			if tc.onClose {
 				listener.onClose = srv.Close
 			}
-			ss.SetEventListener(listener)
-			ss.SetReader(wholeFrameReader{})
-			ss.SetWriter(wholeBufferReadWriter{})
+			ss, peer := newRefusalTestSession(t, srv, listener)
 
-			writeErr := startRefusedSession(t, srv, ss, b)
-			requireFailedStart(t, ss, listener, b, writeErr)
+			writeErr, runErr := startRefusedSession(t, srv, ss, peer, alwaysQueueFull())
+			if runErr == nil {
+				t.Fatal("run() = nil after the heartbeat was refused")
+			}
+			requireFailedStart(t, ss, listener, peer, writeErr)
 			if !srv.IsClosed() {
 				t.Fatal("server not closed by the failure callback")
 			}
@@ -393,7 +510,7 @@ func TestUDPEndpointClosesWhenHeartbeatTimerRefused(t *testing.T) {
 	}
 	t.Cleanup(srv.Close)
 
-	wheel := stoppedTimerWheel()
+	wheel := alwaysQueueFull()
 	listener := &countingEventListener{}
 	srv.runUDPEventLoop(func(s Session) error {
 		s.(*session).timerWheel = wheel
@@ -412,6 +529,9 @@ func TestUDPEndpointClosesWhenHeartbeatTimerRefused(t *testing.T) {
 	time.Sleep(20 * time.Millisecond) // let a duplicate delivery show up
 	if opens, errs, closes := listener.counts(); opens != 1 || errs != 1 || closes != 1 {
 		t.Fatalf("OnOpen/OnError/OnClose = %d/%d/%d, want 1/1/1", opens, errs, closes)
+	}
+	if got, want := wheel.attempts.Load(), int32(1+len(heartbeatRetryDelays)); got != want {
+		t.Fatalf("AddTimer attempts = %d, want %d", got, want)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, _, err = conn.ReadFrom(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {

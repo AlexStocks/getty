@@ -152,8 +152,8 @@ type session struct {
 	heartbeatTimer *gxtime.Timer
 	lifecycle      *sessionLifecycle
 	// timerWheel, when set, replaces defaultTimerWheel for the heartbeat.
-	// Tests use a stopped wheel to make AddTimer fail.
-	timerWheel *gxtime.TimerWheel
+	// Tests use it to refuse or observe heartbeat timers.
+	timerWheel heartbeatTimerWheel
 
 	// done
 	wait time.Duration
@@ -175,6 +175,11 @@ type session struct {
 	closeCallback      callbacks
 	closeCallbackMutex sync.RWMutex
 	callbackDepth      uatomic.Int32
+}
+
+// heartbeatTimerWheel is the part of *gxtime.TimerWheel the heartbeat uses.
+type heartbeatTimerWheel interface {
+	AddTimer(f gxtime.TimerFunc, typ gxtime.TimerType, period time.Duration, arg any) (*gxtime.Timer, error)
 }
 
 type sessionLifecycle struct {
@@ -1082,9 +1087,9 @@ var heartbeatRetryDelays = [...]time.Duration{time.Millisecond, 4 * time.Millise
 func (s *session) startHeartbeat() error {
 	for attempt := 0; ; attempt++ {
 		s.lock.Lock()
-		wheel := s.timerWheel
-		if wheel == nil {
-			wheel = defaultTimerWheel
+		var wheel heartbeatTimerWheel = defaultTimerWheel
+		if s.timerWheel != nil {
+			wheel = s.timerWheel
 		}
 		// #129: OnOpen may have closed the session (directly, or from a goroutine
 		// it handed the session to), in which case stop() already ran
