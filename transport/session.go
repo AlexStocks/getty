@@ -95,6 +95,10 @@ type Session interface {
 	// cleanup and returns, including calls from other goroutines. Otherwise
 	// it waits for completion. Use AsyncResetter to observe completion; never
 	// wait for reset inside a callback of the session being reset.
+	// For a UDP_ENDPOINT session, Reset also closes the shared PacketConn and
+	// stops the endpoint: EndPoint.IsClosed reports true, subsequent PacketConn
+	// reads return net.ErrClosed, and the session cannot continue serving that
+	// endpoint.
 	Reset()
 	Conn() net.Conn
 	Stat() string
@@ -122,6 +126,9 @@ type Session interface {
 	WritePkg(pkg any, timeout time.Duration) (totalBytesLength int, sendBytesLength int, err error)
 	WriteBytes([]byte) (int, error)
 	WriteBytesArray(...[]byte) (int, error)
+	// Close stops the session. For a UDP_ENDPOINT session, closing the
+	// session also closes the shared PacketConn and stops the endpoint so
+	// EndPoint.IsClosed reports true and PacketConn reads return net.ErrClosed.
 	Close()
 
 	AddCloseCallback(handler, key any, callback CallBackFunc)
@@ -277,7 +284,9 @@ type sessionResetRun struct {
 // active at entry. The count covers all goroutines, not just the caller.
 // Later count changes do not change this call's decision to wait. Reset does
 // not return failures; the worker logs them. Use TryReset or ResetAsync when
-// the caller needs the result before reusing the session.
+// the caller needs the result before reusing the session. On a UDP_ENDPOINT,
+// reset closes the shared packet listener and terminates the endpoint
+// (PacketConn reads return net.ErrClosed), so the endpoint cannot be reused.
 func (s *session) Reset() {
 	async := s.callbackDepth.Load() > 0
 	result := s.ResetAsync()
@@ -298,7 +307,8 @@ func (s *session) TryReset() error {
 // ResetAsync requests cleanup without waiting. Pending requests share one
 // worker, but each gets a channel containing its own result (nil on success),
 // followed by closure. Callbacks must return without waiting for that result.
-// Stop starting new operations before awaiting completion and reusing a session.
+// Stop starting new operations before awaiting completion and reusing a session;
+// on a UDP_ENDPOINT, reset also stops the endpoint and closes its shared PacketConn.
 func (s *session) ResetAsync() <-chan error {
 	s.resetLock.Lock()
 	defer s.resetLock.Unlock()
@@ -824,7 +834,8 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 	return totalSize, nil
 }
 
-// WriteBytesArray Write multiple packages at once. so we invoke write sys.call just one time.
+// WriteBytesArray writes the given buffers as a batch. On TCP sessions, the
+// batch stays contiguous relative to other session writes.
 func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	if s.IsClosed() {
 		return 0, ErrSessionClosed
@@ -833,7 +844,6 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 		return s.WriteBytes(pkgs[0])
 	}
 
-	// reduce syscall and memcopy for multiple packages
 	// #103: guard s.Connection against concurrent gc() nil-ing it.
 	s.lock.RLock()
 	conn := s.Connection
@@ -844,11 +854,12 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	if _, ok := conn.(*gettyTCPConn); ok {
 		s.packetLock.RLock()
 		defer s.packetLock.RUnlock()
+		// The connection keeps the batch contiguous, using a vector write
+		// where available or serializing the writes itself.
 		lg, err := conn.Send(pkgs)
 		if err != nil {
-			// net.Buffers.WriteTo (writev) can write a prefix and then fail:
-			// report those bytes instead of pretending nothing went out, which
-			// would make a caller resend an already-delivered prefix.
+			// Keep the reported prefix so callers can account for bytes
+			// written before the failure.
 			return lg, perrors.Wrapf(err, "s.Connection.Write(pkgs num:%d)", len(pkgs))
 		}
 		return lg, nil
@@ -863,8 +874,8 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 		// connection serialises one WriteMessage at a time, not the whole loop,
 		// so with a read lock a concurrent Send/WriteBytes could land between
 		// two of this batch's messages (A1, B1, A2) and the peer would see a
-		// batch it cannot recognise. The tcp path gets this for free because its
-		// whole batch is one conn.Send.
+		// batch it cannot recognise. The TCP connection serializes a full batch
+		// with its other writes.
 		s.packetLock.Lock()
 		defer s.packetLock.Unlock()
 		total := 0
@@ -1282,6 +1293,9 @@ func (s *session) handleTCPPackage() error {
 						err = perrors.Errorf("incomplete package length %d > session max message len %d", pktBuf.Len(), maxMsgLen)
 					}
 				}
+				if err == nil && pkg != nil && pkgLen <= 0 {
+					err = perrors.Errorf("invalid package length %d returned by Reader", pkgLen)
+				}
 				// handle case 1
 				if err != nil {
 					log.Warnf("%s, [session.handleTCPPackage] = len{%d}, error:%+v",
@@ -1544,6 +1558,7 @@ func (s *session) gc() {
 	var conn Connection
 	var wait time.Duration
 	var lifecycle *sessionLifecycle
+	var endPoint EndPoint
 
 	s.lock.Lock()
 	if s.attrs != nil {
@@ -1552,6 +1567,7 @@ func (s *session) gc() {
 		s.Connection = nil
 		wait = s.wait
 		lifecycle = s.lifecycle
+		endPoint = s.endPoint
 		if conn != nil && lifecycle != nil {
 			// Register cleanup before another gc/reset can see the detached
 			// connection and begin waiting for lifecycle completion.
@@ -1559,6 +1575,17 @@ func (s *session) gc() {
 		}
 	}
 	s.lock.Unlock()
+
+	if conn != nil {
+		if srv, ok := endPoint.(*server); ok && srv.endPointType == UDP_ENDPOINT {
+			// #207: a UDP endpoint serves all peers over this single session's
+			// shared packet listener. Once the session tears down and closes
+			// that socket, mark the endpoint closed as well so IsClosed() and
+			// Close() callers observe the shutdown instead of seeing a live
+			// server on a closed socket.
+			srv.stop()
+		}
+	}
 
 	go func(conn Connection, wait time.Duration, lifecycle *sessionLifecycle) {
 		if conn != nil && lifecycle != nil {
@@ -1674,8 +1701,8 @@ func (s *session) Send(pkg any) (int, error) {
 	// the maxPacketLen-sized fragments of a concurrent WriteBytes (corrupting the
 	// peer's byte stream framing) or run inside the temporary write-timeout
 	// window that WritePkg(timeout>0) owns via packetLock.Lock.
-	// A read lock is enough: Send performs exactly one conn.Send, so it only has
-	// to be mutually exclusive with the fragmenting (write-locked) writer.
+	// The connection serializes its writes, including TCP batches. The read
+	// lock here coordinates Send with the session's exclusive writers.
 	s.packetLock.RLock()
 	defer s.packetLock.RUnlock()
 	// Snapshot the connection under s.lock and release it before conn.Send:
