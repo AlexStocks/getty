@@ -143,7 +143,7 @@ func requirePeerEOF(t *testing.T, peer net.Conn) {
 // full timer queue (#189).
 func TestHeartbeatStopsAfterClose(t *testing.T) {
 	a, b := net.Pipe()
-	defer b.Close()
+	defer func() { _ = b.Close() }()
 	ss := newTCPSession(a, newServer(TCP_SERVER)).(*session)
 	listener := &countingEventListener{}
 	ss.SetEventListener(listener)
@@ -222,7 +222,7 @@ func TestSessionRunCloseConcurrentlyOnDefaultWheel(t *testing.T) {
 				}
 			}()
 			<-start
-			ss.run()
+			_ = ss.run()
 			ss.Close()
 		}(ss)
 	}
@@ -278,7 +278,7 @@ func startRefusedSession(t *testing.T, srv *server, ss *session, peer net.Conn) 
 				t.Errorf("run panicked: %v", r)
 			}
 		}()
-		ss.run()
+		_ = ss.run()
 	}()
 	select {
 	case <-runDone:
@@ -328,7 +328,7 @@ func requireFailedStart(t *testing.T, ss *session, listener *countingEventListen
 func TestSessionRunClosesWhenHeartbeatTimerRefused(t *testing.T) {
 	srv := newServer(TCP_SERVER)
 	a, b := net.Pipe()
-	defer b.Close()
+	defer func() { _ = b.Close() }()
 	ss := newTCPSession(a, srv).(*session)
 	listener := &countingEventListener{}
 	ss.SetEventListener(listener)
@@ -356,7 +356,7 @@ func TestHeartbeatRefusedCallbacksCanCloseServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newServer(TCP_SERVER)
 			a, b := net.Pipe()
-			defer b.Close()
+			defer func() { _ = b.Close() }()
 			ss := newTCPSession(a, srv).(*session)
 			listener := &countingEventListener{}
 			if tc.closeOnError {

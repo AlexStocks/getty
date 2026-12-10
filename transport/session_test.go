@@ -522,7 +522,7 @@ func TestResetWaitsForPackageLoop(t *testing.T) {
 	ss.SetReader(wholeFrameReader{})
 	ss.SetWriter(timeoutTestWriter{})
 	ss.SetEventListener(&recordingEventListener{})
-	ss.run()
+	_ = ss.run()
 
 	select {
 	case <-netConn.entered:
@@ -709,7 +709,7 @@ func TestRunDoesNotInstallHeartbeatAfterClose(t *testing.T) {
 	ss.SetWriter(timeoutTestWriter{})
 	ss.SetEventListener(&closeOnOpenListener{})
 
-	ss.run()
+	_ = ss.run()
 	ss.grWG.Wait()
 
 	ss.lock.RLock()
@@ -913,7 +913,7 @@ func TestSessionCloseWithSubsecondWaitSendsFIN(t *testing.T) {
 	ss.SetReadTimeout(50 * time.Millisecond)
 	ss.SetWaitTime(500 * time.Millisecond)
 
-	ss.run()
+	_ = ss.run()
 	ss.Close()
 
 	if err := clientConn.conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
