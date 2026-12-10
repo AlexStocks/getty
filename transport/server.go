@@ -805,17 +805,17 @@ func (s *server) runWSEventLoop(newSession NewSessionCallback) {
 	go func() {
 		defer s.wg.Done()
 		var (
-			err     error
-			handler *wsHandler
-			server  *http.Server
+			err        error
+			handler    *wsHandler
+			httpServer *http.Server
 		)
 		handler = newWSHandler(s, newSession)
 		handler.HandleFunc(s.path, handler.serveWSRequest)
-		server = newHTTPServer(s.addr, handler)
+		httpServer = newHTTPServer(s.addr, handler)
 		s.lock.Lock()
-		s.server = server
+		s.server = httpServer
 		s.lock.Unlock()
-		err = server.Serve(s.streamListener)
+		err = httpServer.Serve(s.streamListener)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !s.IsClosed() {
 			// the wss branch has always filtered this: Shutdown() makes Serve
 			// return ErrServerClosed, so a normal Close() logged an error level
@@ -870,20 +870,20 @@ func (s *server) runWSSEventLoop(newSession NewSessionCallback, config *tls.Conf
 	}
 	go func() {
 		var (
-			err     error
-			handler *wsHandler
-			server  *http.Server
+			err        error
+			handler    *wsHandler
+			httpServer *http.Server
 		)
 		defer s.wg.Done()
 
 		handler = newWSHandler(s, newSession)
 		handler.HandleFunc(s.path, handler.serveWSRequest)
-		server = newHTTPServer(s.addr, handler)
-		server.SetKeepAlivesEnabled(true)
+		httpServer = newHTTPServer(s.addr, handler)
+		httpServer.SetKeepAlivesEnabled(true)
 		s.lock.Lock()
-		s.server = server
+		s.server = httpServer
 		s.lock.Unlock()
-		err = server.Serve(tls.NewListener(s.streamListener, config))
+		err = httpServer.Serve(tls.NewListener(s.streamListener, config))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !s.IsClosed() {
 			log.Errorf("http.server.Serve(addr{%s}) = err:%+v", s.addr, perrors.WithStack(err))
 		}
