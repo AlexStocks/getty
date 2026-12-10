@@ -112,6 +112,8 @@ type EventListener interface {
 // Concurrent pending requests share cleanup work, but retain their own result.
 // Success means managed work, connection cleanup, and field reset have finished.
 // Never wait for the result inside a callback of the session being reset.
+// On a UDP_ENDPOINT session, reset also stops the endpoint and closes its
+// shared PacketConn (subsequent reads return net.ErrClosed).
 type AsyncResetter interface {
 	ResetAsync() <-chan error
 }
@@ -119,6 +121,8 @@ type AsyncResetter interface {
 // TryResetter reports ErrResetDuringCallback without requesting reset if any
 // managed callback of this session is active at entry, regardless of the caller's
 // goroutine. Otherwise it waits for reset and returns that operation's result.
+// On a UDP_ENDPOINT session, a completed reset also stops the endpoint and
+// closes its shared PacketConn (subsequent reads return net.ErrClosed).
 type TryResetter interface {
 	TryReset() error
 }
