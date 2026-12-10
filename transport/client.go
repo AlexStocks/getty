@@ -33,7 +33,6 @@ import (
 	gxbytes "github.com/dubbogo/gost/bytes"
 	gxnet "github.com/dubbogo/gost/net"
 	gxsync "github.com/dubbogo/gost/sync"
-	gxtime "github.com/dubbogo/gost/time"
 
 	"github.com/gorilla/websocket"
 
@@ -652,10 +651,15 @@ func (c *client) reConnect() {
 			backOffTimes = maxBackOffTimes
 		}
 		backoff := time.Duration(int64(backOffTimes) * int64(reconnectInterval))
+		// #189: gxtime.After returns a nil channel when the timer wheel refuses
+		// the timer (its action queue is full), and this select would then wait
+		// for c.done alone, leaving the pool short. Use a runtime timer.
+		timer := time.NewTimer(backoff)
 		select {
 		case <-c.done:
+			timer.Stop()
 			return
-		case <-gxtime.After(backoff):
+		case <-timer.C:
 		}
 	}
 }

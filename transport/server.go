@@ -35,7 +35,6 @@ import (
 import (
 	gxnet "github.com/dubbogo/gost/net"
 	gxsync "github.com/dubbogo/gost/sync"
-	gxtime "github.com/dubbogo/gost/time"
 
 	"github.com/gorilla/websocket"
 
@@ -484,10 +483,15 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				// #130: do not sit out the back-off when the server is closing -
 				// Close() waits for this goroutine, and a full delay would also
 				// let the loop call Accept once more before checking IsClosed().
+				// #189: gxtime.After returns a nil channel when the timer wheel
+				// refuses the timer (its action queue is full), and this select
+				// would then wait for s.done alone. Use a runtime timer.
+				timer := time.NewTimer(delay)
 				select {
 				case <-s.done:
+					timer.Stop()
 					return
-				case <-gxtime.After(delay):
+				case <-timer.C:
 				}
 			}
 			_, err = s.accept(newSession)
