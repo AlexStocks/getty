@@ -38,8 +38,8 @@ import (
 
 func TestWriteBytesLargePayloadCountsOnePackage(t *testing.T) {
 	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
 
 	go func() {
 		_, _ = io.Copy(io.Discard, c2)
