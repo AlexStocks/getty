@@ -1104,6 +1104,7 @@ type gettyWSConn struct {
 	// must not race with in-flight writers.
 	streamStarted uatomic.Bool
 	conn          *websocket.Conn
+	server        *server
 }
 
 // create websocket connection
@@ -1257,9 +1258,12 @@ func (w *gettyWSConn) writePong(message []byte) error {
 	return perrors.WithStack(w.threadSafeWriteMessage(websocket.PongMessage, message))
 }
 
+// wsCloseMessage is the Close frame payload sent on every WebSocket close.
+var wsCloseMessage = websocket.FormatCloseMessage(websocket.CloseNormalClosure, "bye-bye!!!")
+
 // CloseConn serializes the close frame with other writers, then closes the transport.
 func (w *gettyWSConn) CloseConn(waitSec int) {
-	if err := w.threadSafeWriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "bye-bye!!!")); err != nil {
+	if err := w.threadSafeWriteMessage(websocket.CloseMessage, wsCloseMessage); err != nil {
 		log.Warnf("failed to send close message: %+v", err)
 	}
 	conn := w.conn.UnderlyingConn()
@@ -1271,6 +1275,16 @@ func (w *gettyWSConn) CloseConn(waitSec int) {
 	if err := w.conn.Close(); err != nil {
 		log.Warnf("failed to close websocket conn: %+v", err)
 	}
+	if w.server != nil {
+		w.server.forgetWSConn(conn)
+	}
+}
+
+// writeCloseFrame sends a best-effort Close frame for a server shutdown. It
+// bypasses writeLock on purpose: WriteControl is Gorilla's concurrent control
+// write with its own deadline, so a stalled writer cannot hold Server.Close().
+func (w *gettyWSConn) writeCloseFrame(deadline time.Time) {
+	_ = w.conn.WriteControl(websocket.CloseMessage, wsCloseMessage, deadline)
 }
 
 // threadSafeWriteMessage holds writeLock across the deadline update and message

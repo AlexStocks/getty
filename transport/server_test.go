@@ -28,16 +28,20 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 import (
+	"github.com/gorilla/websocket"
+
 	"github.com/stretchr/testify/assert"
 )
 
@@ -545,7 +549,8 @@ func TestWSServeWSRequestClosesSelfConnectConn(t *testing.T) {
 		header: make(http.Header),
 		conn:   conn,
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1/ws", nil)
+	ctx := context.WithValue(context.Background(), wsServerConnKey{}, net.Conn(conn))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,6 +570,404 @@ func TestWSServeWSRequestClosesSelfConnectConn(t *testing.T) {
 	if !conn.closed {
 		t.Fatal("expected self-connect websocket connection to be closed")
 	}
+	if len(server.wsConns) != 0 {
+		t.Fatal("rejected WebSocket connection is still registered")
+	}
+}
+
+func TestWebsocketHandlerRequiresTransport(t *testing.T) {
+	srv := newServer(WS_SERVER, WithWebsocketServerPath("/ws"))
+	defer srv.Close()
+	handler := newWSHandler(srv, func(Session) error {
+		t.Fatal("created session without a transport")
+		return nil
+	})
+	response := httptest.NewRecorder()
+	handler.serveWSRequest(response, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("handler returned status %d, want %d", response.Code, http.StatusInternalServerError)
+	}
+}
+
+func TestWebsocketServerDefaultTimeouts(t *testing.T) {
+	for _, kind := range []EndPointType{WS_SERVER, WSS_SERVER} {
+		srv := newServer(kind, WithWebsocketServerPath("/ws"),
+			WithWebsocketServerReadHeaderTimeout(0), WithWebsocketServerIdleTimeout(-time.Second),
+			WithWebsocketServerHandshakeTimeout(0))
+		assert.Equal(t, 5*time.Second, srv.readHeaderTimeout)
+		assert.Equal(t, time.Minute, srv.idleTimeout)
+		assert.Equal(t, 5*time.Second, srv.handshakeTimeout)
+	}
+}
+
+type wsPipeListener struct {
+	conn   net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (listener *wsPipeListener) Accept() (net.Conn, error) {
+	if listener.conn != nil {
+		conn := listener.conn
+		listener.conn = nil
+		return conn, nil
+	}
+	<-listener.closed
+	return nil, net.ErrClosed
+}
+
+func (listener *wsPipeListener) Close() error {
+	listener.once.Do(func() { close(listener.closed) })
+	return nil
+}
+
+func (*wsPipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestWebsocketServerDeadlines(t *testing.T) {
+	const header = 15 * time.Second
+	const idle = 20 * time.Second
+	const handshake = 25 * time.Second
+	const upgrade = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+	for _, tt := range []struct {
+		name      string
+		request   string
+		timeout   time.Duration
+		keepAlive bool
+		tls       bool
+		shutdown  bool
+	}{
+		{name: "new", timeout: header},
+		{name: "headers", request: "GET /ws HTTP/1.1\r\n", timeout: header},
+		{name: "TLS handshake", tls: true, timeout: header},
+		{name: "keep-alive", request: "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n", keepAlive: true, timeout: idle},
+		{name: "upgrade response", request: upgrade, timeout: handshake},
+		{name: "close new", shutdown: true},
+		{name: "close during headers", request: "GET /ws HTTP/1.1\r\n", shutdown: true},
+		{name: "close during TLS", tls: true, shutdown: true},
+		{name: "close during upgrade response", request: upgrade, shutdown: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				kind := WS_SERVER
+				var config *tls.Config
+				if tt.tls {
+					kind = WSS_SERVER
+					config = &tls.Config{MinVersion: tls.VersionTLS12}
+				}
+				srv := newServer(kind, WithWebsocketServerPath("/ws"),
+					WithWebsocketServerReadHeaderTimeout(header), WithWebsocketServerIdleTimeout(idle),
+					WithWebsocketServerHandshakeTimeout(handshake))
+				local, peer := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				srv.streamListener = &wsPipeListener{conn: &startupDistinctAddrConn{Conn: local}, closed: make(chan struct{})}
+				srv.runWSEventLoop(func(Session) error { return errors.New("unexpected upgrade") }, config)
+				defer srv.Close()
+				if tt.request != "" {
+					if _, err := io.WriteString(peer, tt.request); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tt.keepAlive {
+					response, err := http.ReadResponse(bufio.NewReader(peer), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = response.Body.Close() }()
+					if _, err := io.Copy(io.Discard, response.Body); err != nil {
+						t.Fatal(err)
+					}
+				}
+				synctest.Wait()
+				start := time.Now()
+				if tt.shutdown {
+					srv.Close()
+					if elapsed := time.Since(start); elapsed > serverFastFailTimeout {
+						t.Fatalf("Close took %v", elapsed)
+					}
+				} else {
+					time.Sleep(tt.timeout - time.Millisecond)
+					synctest.Wait()
+					if err := peer.SetReadDeadline(time.Time{}); err != nil {
+						t.Fatalf("pipe closed before the configured timeout: %v", err)
+					}
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+				}
+				_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+				if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("expected peer EOF, got %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestWebsocketServerCloseBoundsHTTPOverTLS(t *testing.T) {
+	now := time.Now()
+	ca := newTestCertificateAuthority(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	config := &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "shutdown", true)}}
+	clientConfig := &tls.Config{
+		RootCAs:    roots,
+		ServerName: "127.0.0.1",
+		Time:       func() time.Time { return now },
+	}
+
+	for _, idle := range []bool{false, true} {
+		t.Run(fmt.Sprintf("idle=%t", idle), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := newServer(WSS_SERVER, WithWebsocketServerPath("/ws"),
+					WithWebsocketServerReadHeaderTimeout(time.Minute),
+					WithWebsocketServerIdleTimeout(time.Minute))
+				local, peer := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				srv.streamListener = &wsPipeListener{conn: local, closed: make(chan struct{})}
+				srv.runWSEventLoop(func(Session) error { return errors.New("unexpected upgrade") }, config)
+				defer srv.Close()
+
+				client := tls.Client(peer, clientConfig)
+				if err := client.HandshakeContext(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				request := "GET /missing HTTP/1.1\r\n"
+				if idle {
+					request += "Host: localhost\r\n\r\n"
+				}
+				if _, err := io.WriteString(client, request); err != nil {
+					t.Fatal(err)
+				}
+				if idle {
+					response, err := http.ReadResponse(bufio.NewReader(client), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.Copy(io.Discard, response.Body); err != nil {
+						t.Fatal(err)
+					}
+					if err := response.Body.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// The TLS handshake is complete and the peer no longer reads,
+				// so sending close_notify now would block on the pipe.
+				synctest.Wait()
+				start := time.Now()
+				srv.Close()
+				if elapsed := time.Since(start); elapsed > serverFastFailTimeout {
+					t.Fatalf("HTTP shutdown took %v, want at most %v", elapsed, serverFastFailTimeout)
+				}
+				if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("expected the HTTP transport to be closed, got %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestWebsocketServerUpgradedSession(t *testing.T) {
+	for _, kind := range []EndPointType{WS_SERVER, WSS_SERVER} {
+		t.Run(kind.String(), func(t *testing.T) {
+			const timeout = 100 * time.Millisecond
+			opts := []ServerOption{WithLocalAddress("127.0.0.1:0"), WithWebsocketServerPath("/ws"),
+				WithWebsocketServerReadHeaderTimeout(timeout), WithWebsocketServerIdleTimeout(timeout),
+				WithWebsocketServerHandshakeTimeout(timeout)}
+			dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+			scheme := "ws"
+			if kind == WSS_SERVER {
+				scheme = "wss"
+				ca := newTestCertificateAuthority(t)
+				cert, key := writeTLSPair(t, t.TempDir(), "server", ca.issue(t, "websocket server", true))
+				opts = append(opts, WithWebsocketServerCert(cert), WithWebsocketServerPrivateKey(key))
+				roots := x509.NewCertPool()
+				roots.AddCert(ca.cert)
+				dialer.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+			}
+			srv := newServer(kind, opts...)
+			srv.RunEventLoop(func(ss Session) error {
+				ss.SetPkgHandler(wholeBufferReadWriter{})
+				ss.SetEventListener(&echoBytesListener{})
+				return nil
+			})
+			defer srv.Close()
+			peer, _, err := dialer.Dial(scheme+"://"+srv.Listener().Addr().String()+"/ws", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = peer.Close() }()
+			time.Sleep(2 * timeout)
+			if err := peer.WriteMessage(websocket.BinaryMessage, []byte("hello")); err != nil {
+				t.Fatal(err)
+			}
+			_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+			if _, reply, err := peer.ReadMessage(); err != nil || string(reply) != "hello" {
+				t.Fatalf("echo after upgrade deadlines = %q, %v", reply, err)
+			}
+			srv.Close()
+			assertWSCloseFrame(t, peer)
+			assertPeerClosed(t, peer.UnderlyingConn(), "Server.Close after WebSocket upgrade")
+		})
+	}
+}
+
+// assertWSCloseFrame checks that the peer's next message is the server's
+// normal WebSocket Close frame.
+func assertWSCloseFrame(t *testing.T, peer *websocket.Conn) {
+	t.Helper()
+
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var closeErr *websocket.CloseError
+	if _, _, err := peer.ReadMessage(); !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseNormalClosure {
+		t.Fatalf("expected a normal Close frame from Server.Close, got %v", err)
+	}
+}
+
+// writeSignalConn reports the first connection write started after arming,
+// which is how a test observes a writer blocked on a net.Pipe peer that never
+// reads.
+type writeSignalConn struct {
+	startupDistinctAddrConn
+	armed   atomic.Bool
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *writeSignalConn) Write(p []byte) (int, error) {
+	if c.armed.Load() {
+		c.once.Do(func() { close(c.entered) })
+	}
+	return c.Conn.Write(p)
+}
+
+// TestWebsocketServerCloseSkipsStalledWriter: a writer blocked on a peer that
+// stopped reading holds Gorilla's write lock, so shutdown can only attempt the
+// Close frame. Server.Close() must give up at its budget instead of waiting for
+// the writer, and must close the transport so the writer returns.
+func TestWebsocketServerCloseSkipsStalledWriter(t *testing.T) {
+	const upgrade = "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+	srv := newServer(WS_SERVER, WithWebsocketServerPath("/ws"),
+		WithWebsocketServerReadHeaderTimeout(time.Minute), WithWebsocketServerIdleTimeout(time.Minute),
+		WithWebsocketServerHandshakeTimeout(time.Minute))
+	local, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	stalled := &writeSignalConn{startupDistinctAddrConn: startupDistinctAddrConn{Conn: local}, entered: make(chan struct{})}
+	srv.streamListener = &wsPipeListener{conn: stalled, closed: make(chan struct{})}
+	sessions := make(chan *gettyWSConn, 1)
+	srv.runWSEventLoop(func(ss Session) error {
+		ss.SetPkgHandler(wholeBufferReadWriter{})
+		ss.SetEventListener(&echoBytesListener{})
+		wsConn := ss.(*session).Connection.(*gettyWSConn)
+		// Longer than the shutdown budget, so waiting for this writer shows.
+		wsConn.SetWriteTimeout(5 * time.Second)
+		sessions <- wsConn
+		return nil
+	}, nil)
+	defer srv.Close()
+
+	if _, err := io.WriteString(peer, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the 101 response so the upgrade and the session callback finish.
+	reader := bufio.NewReader(peer)
+	for ended := false; !ended; {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		ended = line == "\r\n"
+	}
+	var wsConn *gettyWSConn
+	select {
+	case wsConn = <-sessions:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session was not created")
+	}
+
+	// The send below blocks on the pipe, which the test never drains, so it
+	// holds Gorilla's write lock the way a Send to a stalled peer does.
+	stalled.armed.Store(true)
+	sent := make(chan error, 1)
+	go func() {
+		_, err := wsConn.Send(make([]byte, 4096))
+		sent <- err
+	}()
+	select {
+	case <-stalled.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the writer did not start")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		srv.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(4 * time.Second):
+		t.Fatal("Close waited for the stalled writer")
+	}
+	select {
+	case <-sent:
+	case <-time.After(4 * time.Second):
+		t.Fatal("the stalled writer did not return after Close")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected the transport to be closed without a Close frame, got %v", err)
+	}
+}
+
+func TestWebsocketServerCloseBoundsConcurrentSessionClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newServer(WS_SERVER, WithWebsocketServerPath("/ws"))
+		local, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		stalled := &writeSignalConn{startupDistinctAddrConn: startupDistinctAddrConn{Conn: local}, entered: make(chan struct{})}
+		srv.streamListener = &wsPipeListener{conn: stalled, closed: make(chan struct{})}
+		starting := make(chan Session, 1)
+		release := make(chan struct{})
+		defer close(release)
+		srv.runWSEventLoop(func(ss Session) error {
+			ss.SetPkgHandler(wholeBufferReadWriter{})
+			ss.SetEventListener(&echoBytesListener{})
+			ss.SetWriteTimeout(time.Minute)
+			starting <- ss
+			<-release
+			return nil
+		}, nil)
+		defer srv.Close()
+
+		dialer := websocket.Dialer{
+			NetDialContext: func(context.Context, string, string) (net.Conn, error) { return peer, nil },
+		}
+		ws, _, err := dialer.Dial("ws://localhost/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ws.Close() }()
+		ss := <-starting
+		stalled.armed.Store(true)
+
+		start := time.Now()
+		closed := make(chan struct{})
+		go func() {
+			srv.Close()
+			close(closed)
+		}()
+		<-stalled.entered
+		synctest.Wait()
+		ss.Close() // Extends the pipe's write deadline while the Close frame is blocked.
+		<-closed
+		if elapsed := time.Since(start); elapsed > serverFastFailTimeout {
+			t.Fatalf("Close took %v after Session.Close moved the deadline", elapsed)
+		}
+		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected the WebSocket transport to be closed, got %v", err)
+		}
+	})
 }
 
 type hijackResponseWriter struct {

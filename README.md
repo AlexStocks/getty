@@ -465,10 +465,13 @@ still in their handshake or callbacks, the accept loop stops accepting until
 one finishes, so later connections wait in the listener backlog instead of each
 holding a goroutine and a descriptor.
 
-WS/WSS callbacks run in HTTP handler goroutines outside the server's event-loop
-wait group, so they retain the normal event-loop wait. This wait does not include
-the upgraded (hijacked) websocket connections or their handlers; applications
-remain responsible for closing established sessions as needed.
+For WS/WSS, `Server.Close()` gives HTTP requests one second to finish, then
+force-closes any remaining HTTP connections. Upgraded WebSocket connections get a
+best-effort Close frame within an additional one-second budget. The server then
+closes their transports directly to avoid waiting for TLS close_notify writes.
+Session callbacks may finish asynchronously. If shutdown interrupts
+`NewSessionCallback`, the session is cleaned up when the callback returns.
+Concurrent `Close()` calls may return while the first call finishes shutdown.
 
 #### Event Loop
 
@@ -476,7 +479,19 @@ The server starts the event loop through the `RunEventLoop` method:
 
 ```go
 func (s *server) RunEventLoop(newSession NewSessionCallback) {
+    if s.IsClosed() {
+        return
+    }
+
+    var wssConfig *tls.Config
+    if s.endPointType == WSS_SERVER {
+        wssConfig = s.buildWSSTLSConfig()
+    }
+
     if err := s.listen(); err != nil {
+        if perrors.Cause(err) == errServerClosed {
+            return
+        }
         panic(fmt.Errorf("server.listen() = error:%+v", perrors.WithStack(err)))
     }
 
@@ -485,10 +500,8 @@ func (s *server) RunEventLoop(newSession NewSessionCallback) {
         s.runTCPEventLoop(newSession)
     case UDP_ENDPOINT:
         s.runUDPEventLoop(newSession)
-    case WS_SERVER:
-        s.runWSEventLoop(newSession)
-    case WSS_SERVER:
-        s.runWSSEventLoop(newSession)
+    case WS_SERVER, WSS_SERVER:
+        s.runWSEventLoop(newSession, wssConfig)
     default:
         panic(fmt.Sprintf("illegal server type %s", s.endPointType.String()))
     }
@@ -507,9 +520,15 @@ Getty uses functional options pattern to configure servers and clients, providin
 
 **WebSocket Configuration**
 - **`WithWebsocketServerPath(path string)`**: Set WebSocket request path
+- `WithWebsocketServerReadHeaderTimeout(d)` limits HTTP header reads and the WSS TLS handshake (default 5 seconds).
+- `WithWebsocketServerIdleTimeout(d)` limits the wait for the next HTTP keep-alive request (default 1 minute).
+- `WithWebsocketServerHandshakeTimeout(d)` limits the time to write the WebSocket upgrade response (default 5 seconds).
 - **`WithWebsocketServerCert(cert string)`**: Set server certificate file
 - **`WithWebsocketServerPrivateKey(key string)`**: Set server private key file
 - **`WithWebsocketServerRootCert(cert string)`**: Set root certificate file
+
+The timeout options accept positive `time.Duration` values. Established WebSocket
+sessions use their own read and write timeouts.
 
 **TLS Configuration**
 - **`WithServerSslEnabled(sslEnabled bool)`**: Enable/disable SSL
