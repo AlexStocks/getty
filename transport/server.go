@@ -85,7 +85,11 @@ type StreamServer interface {
 	Listener() net.Listener
 }
 
-// PacketServer is like udp listen endpoint
+// PacketServer is like udp listen endpoint.
+// A UDP_ENDPOINT serves all peers over a single session bound to PacketConn;
+// when that session closes, fails in OnOpen, or is reset (via Reset,
+// ResetAsync, or TryReset), the endpoint stops, IsClosed reports true, and
+// subsequent PacketConn reads return net.ErrClosed.
 type PacketServer interface {
 	Server
 	// PacketConn get the network listener
@@ -178,7 +182,10 @@ func NewTCPServer(opts ...ServerOption) Server {
 	return newServer(TCP_SERVER, opts...)
 }
 
-// NewUDPEndPoint builds a unconnected udp server.
+// NewUDPEndPoint builds an unconnected udp server.
+// It serves all peers through a single session sharing PacketConn; closing
+// or resetting that session stops the endpoint and closes PacketConn
+// (subsequent reads return net.ErrClosed).
 func NewUDPEndPoint(opts ...ServerOption) Server {
 	return newServer(UDP_ENDPOINT, opts...)
 }
