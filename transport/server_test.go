@@ -41,6 +41,10 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+import (
+	logutil "github.com/AlexStocks/getty/util"
+)
+
 type listenerTLSConfigBuilder struct {
 	config *tls.Config
 	err    error
@@ -681,6 +685,53 @@ func TestAcceptClosesSelfConnect(t *testing.T) {
 	}
 }
 
+func TestAcceptSessionPanicLogSummary(t *testing.T) {
+	capture := &logLineRecorder{}
+	previousLogger := logutil.GetLogger()
+	logutil.SetLogger(capture)
+	defer logutil.SetLogger(previousLogger)
+
+	srv := newServer(TCP_SERVER)
+	defer srv.Close()
+	srv.rejections.interval = time.Hour
+
+	for _, message := range []string{"callback panic", "suppressed panic"} {
+		local, remote := net.Pipe()
+		defer func() { _ = local.Close() }()
+		defer func() { _ = remote.Close() }()
+		srv.streamListener = newSingleAcceptListener(&startupDistinctAddrConn{Conn: local})
+
+		_, err := srv.accept(func(Session) error { panic(message) })
+		if err == nil {
+			t.Fatal("accept() lost the callback panic")
+		}
+	}
+
+	var summary, diagnostic string
+	for _, line := range capture.snapshot() {
+		if !strings.Contains(line, "rejected connection") {
+			continue
+		}
+		if strings.Contains(line, "suppressed panic") {
+			t.Fatalf("suppressed panic was logged: %q", line)
+		}
+		if strings.Contains(line, "goroutine") {
+			diagnostic = line
+			continue
+		}
+		summary = line
+	}
+	if summary == "" || !strings.Contains(summary, "callback panic") {
+		t.Fatalf("missing one-line rejection summary: %q", summary)
+	}
+	if strings.Contains(summary, "\n") {
+		t.Fatalf("rejection summary contains multiple lines: %q", summary)
+	}
+	if diagnostic == "" || !strings.Contains(diagnostic, "callback panic") {
+		t.Fatalf("missing separate panic diagnostic: %q", diagnostic)
+	}
+}
+
 // Regression test for #125: a udp endpoint's newSession callback returning an
 // error used to panic inside the goroutine RunEventLoop spawned, and a panic
 // there cannot be recovered by any caller - a transient error in a user callback
@@ -762,6 +813,16 @@ func (callbackProbeListener) OnClose(Session)        {}
 func (callbackProbeListener) OnError(Session, error) {}
 func (callbackProbeListener) OnCron(Session)         {}
 func (callbackProbeListener) OnMessage(Session, any) {}
+
+type openSignalListener struct {
+	callbackProbeListener
+	opened chan struct{}
+}
+
+func (l *openSignalListener) OnOpen(Session) error {
+	close(l.opened)
+	return nil
+}
 
 // TestUserCallbackPanicsAreContained: both user callbacks run on a goroutine this
 // library started, where nothing recovers a panic, so before the fix either one
@@ -885,6 +946,211 @@ func TestTCPAcceptBacksOffOnPersistentError(t *testing.T) {
 	assert.GreaterOrEqual(t, calls, 2, "the accept loop stopped retrying")
 	assert.LessOrEqual(t, calls, 50,
 		"the accept loop made %d Accept calls in 300ms: a persistent non-timeout error is not backed off", calls)
+}
+
+// selfConnectAfterErrorsListener establishes listener backoff before accepting
+// a self-connect. Its real listener is used for all subsequent accepts.
+type selfConnectAfterErrorsListener struct {
+	net.Listener
+	failures      int
+	selfConnect   *selfConnectConn
+	selfConnectAt chan time.Time
+}
+
+func (l *selfConnectAfterErrorsListener) Accept() (net.Conn, error) {
+	if l.failures > 0 {
+		l.failures--
+		return nil, persistentAcceptError{}
+	}
+	if l.selfConnect != nil {
+		conn := l.selfConnect
+		l.selfConnect = nil
+		l.selfConnectAt <- time.Now()
+		return conn, nil
+	}
+	return l.Listener.Accept()
+}
+
+func TestTCPSelfConnectResetsAcceptBackoff(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	// Queue the real client before starting the loop so dialing time is excluded
+	// from the measurement. Nine listener errors raise the backoff to one second.
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	selfConnect := &selfConnectConn{addr: listener.Addr()}
+	selfConnectAt := make(chan time.Time, 1)
+	srv := newServer(TCP_SERVER, WithLocalAddress(listener.Addr().String()))
+	srv.streamListener = &selfConnectAfterErrorsListener{
+		Listener: listener, failures: 9, selfConnect: selfConnect, selfConnectAt: selfConnectAt,
+	}
+	opened := make(chan struct{})
+	srv.runTCPEventLoop(func(ss Session) error {
+		ss.SetPkgHandler(callbackProbeReadWriter{})
+		ss.SetEventListener(&openSignalListener{opened: opened})
+		return nil
+	})
+	defer srv.Close()
+
+	var start time.Time
+	select {
+	case start = <-selfConnectAt:
+	case <-time.After(10 * time.Second):
+		t.Fatal("accept loop never reached the self-connect")
+	}
+	select {
+	case <-opened:
+		if elapsed := time.Since(start); elapsed >= 750*time.Millisecond {
+			t.Fatalf("the valid connection opened %v after the self-connect, want no inherited backoff", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("accept loop never opened the valid connection")
+	}
+	if !selfConnect.closed {
+		t.Fatal("accept loop left the self-connect open")
+	}
+}
+
+// TestTCPRejectedSessionsDoNotBackOffAccept is the regression test for #192.
+// NewSessionCallback rejections belong to one accepted connection, not to the
+// listener, so they must not make the next valid client wait through #130's
+// exponential accept backoff. They are also rate limited, so a flood of them
+// cannot log at the connection rate.
+func TestTCPRejectedSessionsDoNotBackOffAccept(t *testing.T) {
+	const rejections = 10
+
+	capture := &logLineRecorder{}
+	previousLogger := logutil.GetLogger()
+	logutil.SetLogger(capture)
+	defer logutil.SetLogger(previousLogger)
+
+	// One slot makes the test wait for all rejection reports before OnOpen.
+	srv := newServer(TCP_SERVER, WithLocalAddress("127.0.0.1:0"), WithServerMaxConcurrentStartups(1))
+	srv.rejections.interval = time.Hour
+	opened := make(chan struct{})
+	var calls atomic.Int32
+	srv.RunEventLoop(func(ss Session) error {
+		if calls.Add(1) <= rejections {
+			return errors.New("session rejected")
+		}
+		ss.SetPkgHandler(callbackProbeReadWriter{})
+		ss.SetEventListener(&openSignalListener{opened: opened})
+		return nil
+	})
+	defer srv.Close()
+
+	addr := srv.Listener().Addr().String()
+	conns := make([]net.Conn, 0, rejections+1)
+	defer func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	}()
+	for range rejections {
+		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+		if err != nil {
+			t.Fatalf("dial rejected connection: %v", err)
+		}
+		conns = append(conns, conn)
+	}
+
+	start := time.Now()
+	good, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial valid connection after rejections: %v", err)
+	}
+	conns = append(conns, good)
+	select {
+	case <-opened:
+		elapsed := time.Since(start)
+		t.Logf("valid connection opened after %v", elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("valid connection opened after %v, want no accept backoff", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("valid connection never opened after %d rejections", rejections)
+	}
+	if got := calls.Load(); got != rejections+1 {
+		t.Fatalf("NewSessionCallback calls = %d, want %d", got, rejections+1)
+	}
+	var reports int
+	for _, line := range capture.snapshot() {
+		if strings.Contains(line, "rejected connection") {
+			reports++
+		}
+	}
+	if reports != 1 {
+		t.Fatalf("rejection log lines = %d for %d rejections in one interval, want 1: %q",
+			reports, rejections, capture.snapshot())
+	}
+}
+
+func TestTCPStartupRejectionsShareLogLimiter(t *testing.T) {
+	capture := &logLineRecorder{}
+	previousLogger := logutil.GetLogger()
+	logutil.SetLogger(capture)
+	defer logutil.SetLogger(previousLogger)
+
+	srv := newServer(TCP_SERVER, WithServerTlsHandshakeTimeout(time.Millisecond))
+	defer srv.Close()
+	srv.rejections.interval = time.Hour
+
+	rejected := func(Session) error { return errors.New("callback rejection") }
+	for i := range 3 {
+		local, remote := net.Pipe()
+		var conn net.Conn = &startupDistinctAddrConn{Conn: local}
+		if i < 2 {
+			conn = tls.Server(conn, &tls.Config{})
+		}
+		_, err := srv.startSession(rejected, conn)
+		_ = local.Close()
+		_ = remote.Close()
+		if err == nil {
+			t.Fatal("expected startup failure")
+		}
+	}
+
+	var reports []string
+	for _, line := range capture.snapshot() {
+		if strings.Contains(line, "rejected connection") {
+			reports = append(reports, line)
+		}
+	}
+	if len(reports) != 1 || !strings.Contains(reports[0], "TLS handshake") {
+		t.Fatalf("expected a single TLS rejection report, got %q", reports)
+	}
+}
+
+func TestRejectionLogLimiter(t *testing.T) {
+	var limiter rejectionLogLimiter
+	limiter.interval = time.Second
+	start := time.Unix(0, 0)
+
+	if suppressed, _, ok := limiter.allow(start); !ok || suppressed != 0 {
+		t.Fatalf("first rejection: suppressed=%d ok=%v, want it reported at once", suppressed, ok)
+	}
+	var pending sync.WaitGroup
+	for range 5 {
+		pending.Go(func() {
+			if suppressed, _, ok := limiter.allow(start.Add(time.Millisecond)); ok || suppressed != 0 {
+				t.Errorf("rejection inside the interval reported: suppressed=%d ok=%v", suppressed, ok)
+			}
+		})
+	}
+	pending.Wait()
+	if suppressed, _, ok := limiter.allow(start.Add(time.Second)); !ok || suppressed != 5 {
+		t.Fatalf("rejection after the interval: suppressed=%d ok=%v, want the 5 folded ones reported", suppressed, ok)
+	}
+	if suppressed, total, ok := limiter.allow(start.Add(2 * time.Second)); !ok || suppressed != 0 || total != 8 {
+		t.Fatalf("isolated rejection: suppressed=%d total=%d ok=%v, want one report and eight total", suppressed, total, ok)
+	}
 }
 
 // TestWebsocketServerRequiresPath: an empty path reaches ServeMux.HandleFunc(""),

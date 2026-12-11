@@ -120,6 +120,8 @@ type server struct {
 	startupSem chan struct{}
 	// initializing counts active TCP/UDP initialization callbacks under lock.
 	initializing int
+	// rejections bounds logging across concurrent TCP session startups.
+	rejections rejectionLogLimiter
 }
 
 func (s *server) init(opts ...ServerOption) {
@@ -133,6 +135,7 @@ func newServer(t EndPointType, opts ...ServerOption) *server {
 		endPointID:   serverID.Add(1),
 		endPointType: t,
 		done:         make(chan struct{}),
+		rejections:   rejectionLogLimiter{interval: rejectionLogInterval},
 	}
 	s.doneCtx, s.doneCancel = context.WithCancel(context.Background())
 	s.tlsHandshakeTimeout = defaultTLSHandshakeTimeout
@@ -394,6 +397,55 @@ func callNewSession(cb NewSessionCallback, ss Session) (err error) {
 	return cb(ss)
 }
 
+const rejectionLogInterval = time.Second
+
+// rejectionLogLimiter folds rejections arriving within one interval into the
+// next report so log volume is independent of connection rate.
+type rejectionLogLimiter struct {
+	mu         sync.Mutex
+	interval   time.Duration
+	next       time.Time
+	suppressed int
+	total      int
+}
+
+func (l *rejectionLogLimiter) allow(now time.Time) (suppressed, total int, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.total++
+	if now.Before(l.next) {
+		l.suppressed++
+		return 0, l.total, false
+	}
+	suppressed, l.suppressed = l.suppressed, 0
+	l.next = now.Add(l.interval)
+	return suppressed, l.total, true
+}
+
+func (s *server) logStartupRejection(conn net.Conn, stage string, err error) {
+	if s.IsClosed() || errors.Is(err, errServerClosed) {
+		return
+	}
+	suppressed, total, ok := s.rejections.allow(time.Now())
+	if !ok {
+		return
+	}
+
+	message := err.Error()
+	if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
+		// Keep the stack in a separate, rate-limited diagnostic.
+		log.Debugf("server{%s} rejected connection from %v (%s): %s", s.addr, conn.RemoteAddr(), stage, message)
+		message = message[:lineEnd]
+	}
+	if suppressed == 0 {
+		log.Infof("server{%s} rejected connection from %v (%s): %s", s.addr, conn.RemoteAddr(), stage, message)
+		return
+	}
+	log.Infof("server{%s} rejected connection from %v (%s): %s (+%d suppressed, %d total since start)",
+		s.addr, conn.RemoteAddr(), stage, message, suppressed, total)
+}
+
 // accept accepts a connection, configures its session and runs session startup.
 // If initialization fails before run, it closes the accepted connection.
 // Session startup handles OnOpen failure and shutdown through its own lifecycle.
@@ -453,12 +505,14 @@ func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Ses
 		// it is blocking. A handshake started from another goroutine is also
 		// interrupted by doneCtx, so the shortened wait does not delay shutdown.
 		if err := s.invokeInitCallback(func() error { return s.handshakeSession(tlsConn) }); err != nil {
+			s.logStartupRejection(conn, "TLS handshake", err)
 			return nil, err
 		}
 	}
 
 	ss := newTCPSession(conn, s)
 	if err := s.initSession(newSession, ss); err != nil {
+		s.logStartupRejection(conn, "session initialization", err)
 		return nil, err
 	}
 
@@ -518,11 +572,6 @@ func (s *server) serveAcceptedConn(newSession NewSessionCallback, conn net.Conn)
 		defer s.releaseStartup()
 		if _, err := s.startSession(newSession, conn); err != nil {
 			_ = conn.Close()
-			// A shutdown that interrupted startup is not a client failure.
-			if s.IsClosed() || perrors.Cause(err) == errServerClosed {
-				return
-			}
-			log.Errorf("server{%s}.newSession() = err {%s}", s.addr, perrors.WithStack(err))
 		}
 	}()
 }
@@ -661,6 +710,11 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				// of a normal shutdown rather than a failure to report.
 				if s.IsClosed() {
 					return
+				}
+				if errors.Is(err, errSelfConnect) {
+					// The listener accepted a connection; reset its backoff.
+					delay = 0
+					continue
 				}
 				//	Accept timeouts (per https://github.com/golang/go/issues/45729,
 				//  Timeout() captures the retryable subset of the old Temporary()) are
