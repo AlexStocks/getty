@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 import (
@@ -789,7 +790,11 @@ const maxHTTPErrorLogLen = 512
 func (gettyErrorLogWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimRight(string(p), "\n")
 	if len(msg) > maxHTTPErrorLogLen {
-		msg = msg[:maxHTTPErrorLogLen] + "...(truncated)"
+		cut := maxHTTPErrorLogLen
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "...(truncated)"
 	}
 	log.Info(msg)
 	return len(p), nil

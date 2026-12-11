@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 import (
@@ -65,6 +66,9 @@ type stackLevelRecorder struct {
 func (r *stackLevelRecorder) Warn(args ...any)  { r.loud = true }
 func (r *stackLevelRecorder) Error(args ...any) { r.loud = true }
 
+func (r *stackLevelRecorder) Warnf(string, ...any)  { r.loud = true }
+func (r *stackLevelRecorder) Errorf(string, ...any) { r.loud = true }
+
 func TestHTTPServerErrorLogIsLightweight(t *testing.T) {
 	rec := &stackLevelRecorder{logLineRecorder: &logLineRecorder{}}
 	prev := logutil.GetLogger()
@@ -78,4 +82,18 @@ func TestHTTPServerErrorLogIsLightweight(t *testing.T) {
 	lines := rec.snapshot()
 	assert.Len(t, lines, 1)
 	assert.LessOrEqual(t, len(lines[0]), maxHTTPErrorLogLen+len("...(truncated)"))
+}
+
+func TestHTTPServerErrorLogTruncatesOnRuneBoundary(t *testing.T) {
+	rec := &logLineRecorder{}
+	prev := logutil.GetLogger()
+	logutil.SetLogger(rec)
+	defer logutil.SetLogger(prev)
+
+	srv := newHTTPServer("127.0.0.1:0", nil)
+	srv.ErrorLog.Print(strings.Repeat("a", maxHTTPErrorLogLen-1) + "é")
+
+	lines := rec.snapshot()
+	assert.Len(t, lines, 1)
+	assert.True(t, utf8.ValidString(lines[0]), "truncated line must be valid UTF-8")
 }
