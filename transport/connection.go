@@ -130,9 +130,9 @@ type gettyConn struct {
 	// stateful and must not be treated like a raw connection.
 	codecEnabled  bool
 	readBytes     uatomic.Uint32   // read bytes
-	writeBytes    uatomic.Uint32   // write bytes
+	writeBytes    uatomic.Uint32   // bytes written per underlying send (includes completed chunks on partial WriteBytes failure)
 	readPkgNum    uatomic.Uint32   // recv pkg number
-	writePkgNum   uatomic.Uint32   // send pkg number
+	writePkgNum   uatomic.Uint32   // completed logical packages sent (not incremented if a chunked WriteBytes fails mid-way)
 	active        uatomic.Int64    // last active, in milliseconds
 	rTimeout      uatomic.Duration // network current limiting
 	wTimeout      uatomic.Duration

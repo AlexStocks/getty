@@ -846,6 +846,9 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 	if err != nil {
 		return writeSize + n, perrors.Wrapf(err, "s.Connection.Write(pkg len:%d)", len(pkg))
 	}
+	// Count one logical package only after all chunks succeed. On a mid-loop
+	// error, writeBytes already reflects the bytes sent by earlier chunks while
+	// writePkgNum intentionally remains unchanged for the incomplete package.
 	if chunkedTCP {
 		tcpConn.IncWritePkgNum()
 	}

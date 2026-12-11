@@ -64,6 +64,33 @@ func TestWriteBytesLargePayloadCountsOnePackage(t *testing.T) {
 	assert.Equal(t, uint32(len(payload1)+len(payload2)), ss.gettyConn().writeBytes.Load())
 }
 
+func TestWriteBytesLargePayloadPartialFailureCounters(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close() }()
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		buf := make([]byte, maxPacketLen)
+		_, _ = io.ReadFull(c2, buf)
+		_ = c2.Close()
+	}()
+
+	ss := newTCPSession(c1, nil).(*session)
+
+	// 40 KiB requires 3 chunks: chunk 1 (16 KiB) succeeds, then the peer closes
+	// so chunk 2 fails. writeBytes records the bytes written by the completed
+	// chunk, while writePkgNum stays 0 because the logical package did not finish.
+	payload := make([]byte, 40*1024)
+	n, err := ss.WriteBytes(payload)
+	<-readerDone
+
+	require.Error(t, err)
+	assert.Equal(t, maxPacketLen, n)
+	assert.Equal(t, uint32(maxPacketLen), ss.gettyConn().writeBytes.Load())
+	assert.Equal(t, uint32(0), ss.gettyConn().writePkgNum.Load())
+}
+
 func TestWSUpgradeFailureLogOmitsRequestSecrets(t *testing.T) {
 	capture := &logLineRecorder{}
 	prev := logutil.GetLogger()
