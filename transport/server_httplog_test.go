@@ -20,6 +20,7 @@ package getty
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -52,4 +53,29 @@ func TestHTTPServerErrorLogUsesGettyLogger(t *testing.T) {
 
 	assert.True(t, capture.contains("boom from handler"),
 		"http.Server errors must reach the getty logger, got %v", capture.snapshot())
+}
+
+// stackLevelRecorder fails the test if a forwarded line is logged at Warn or
+// above, which the default zap logger decorates with a stacktrace.
+type stackLevelRecorder struct {
+	*logLineRecorder
+	loud bool
+}
+
+func (r *stackLevelRecorder) Warn(args ...any)  { r.loud = true }
+func (r *stackLevelRecorder) Error(args ...any) { r.loud = true }
+
+func TestHTTPServerErrorLogIsLightweight(t *testing.T) {
+	rec := &stackLevelRecorder{logLineRecorder: &logLineRecorder{}}
+	prev := logutil.GetLogger()
+	logutil.SetLogger(rec)
+	defer logutil.SetLogger(prev)
+
+	srv := newHTTPServer("127.0.0.1:0", nil)
+	srv.ErrorLog.Print(strings.Repeat("x", 10000))
+
+	assert.False(t, rec.loud, "forwarded lines must not be Warn/Error (stacktrace)")
+	lines := rec.snapshot()
+	assert.Len(t, lines, 1)
+	assert.LessOrEqual(t, len(lines[0]), maxHTTPErrorLogLen+len("...(truncated)"))
 }

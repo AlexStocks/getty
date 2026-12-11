@@ -778,10 +778,20 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 // gettyErrorLogWriter forwards what an http.Server writes to its ErrorLog to the
 // getty logger, so those lines honour SetLogger instead of going to the
 // standard logger.
+//
+// Lines go out at Info level and are capped in size: the default zap logger
+// attaches a caller and stacktrace to Warn and above, and a public wss port can
+// see many failed handshakes per second, each producing one of these lines.
 type gettyErrorLogWriter struct{}
 
+const maxHTTPErrorLogLen = 512
+
 func (gettyErrorLogWriter) Write(p []byte) (int, error) {
-	log.Error(strings.TrimRight(string(p), "\n"))
+	msg := strings.TrimRight(string(p), "\n")
+	if len(msg) > maxHTTPErrorLogLen {
+		msg = msg[:maxHTTPErrorLogLen] + "...(truncated)"
+	}
+	log.Info(msg)
 	return len(p), nil
 }
 
