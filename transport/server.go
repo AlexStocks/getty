@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/http"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 import (
@@ -838,6 +840,41 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// gettyErrorLogWriter forwards what an http.Server writes to its ErrorLog to the
+// getty logger, so those lines honour SetLogger instead of going to the
+// standard logger.
+//
+// Lines go out at Info level and are capped in size: the default zap logger
+// attaches a caller and stacktrace to Warn and above, and a public wss port can
+// see many failed handshakes per second, each producing one of these lines.
+type gettyErrorLogWriter struct{}
+
+const maxHTTPErrorLogLen = 512
+
+func (gettyErrorLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\n")
+	if len(msg) > maxHTTPErrorLogLen {
+		cut := maxHTTPErrorLogLen
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "...(truncated)"
+	}
+	log.Info(msg)
+	return len(p), nil
+}
+
+// newHTTPServer builds the http.Server behind a ws or wss server.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:     addr,
+		Handler:  handler,
+		ErrorLog: stdlog.New(gettyErrorLogWriter{}, "", 0),
+		// ReadTimeout:    server.HTTPTimeout,
+		// WriteTimeout:   server.HTTPTimeout,
+	}
+}
+
 // runWSEventLoop serve websocket client request
 // @newSession: new websocket connection callback
 func (s *server) runWSEventLoop(newSession NewSessionCallback) {
@@ -847,22 +884,17 @@ func (s *server) runWSEventLoop(newSession NewSessionCallback) {
 	go func() {
 		defer s.wg.Done()
 		var (
-			err     error
-			handler *wsHandler
-			server  *http.Server
+			err        error
+			handler    *wsHandler
+			httpServer *http.Server
 		)
 		handler = newWSHandler(s, newSession)
 		handler.HandleFunc(s.path, handler.serveWSRequest)
-		server = &http.Server{
-			Addr:    s.addr,
-			Handler: handler,
-			// ReadTimeout:    server.HTTPTimeout,
-			// WriteTimeout:   server.HTTPTimeout,
-		}
+		httpServer = newHTTPServer(s.addr, handler)
 		s.lock.Lock()
-		s.server = server
+		s.server = httpServer
 		s.lock.Unlock()
-		err = server.Serve(s.streamListener)
+		err = httpServer.Serve(s.streamListener)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !s.IsClosed() {
 			// the wss branch has always filtered this: Shutdown() makes Serve
 			// return ErrServerClosed, so a normal Close() logged an error level
@@ -917,25 +949,20 @@ func (s *server) runWSSEventLoop(newSession NewSessionCallback, config *tls.Conf
 	}
 	go func() {
 		var (
-			err     error
-			handler *wsHandler
-			server  *http.Server
+			err        error
+			handler    *wsHandler
+			httpServer *http.Server
 		)
 		defer s.wg.Done()
 
 		handler = newWSHandler(s, newSession)
 		handler.HandleFunc(s.path, handler.serveWSRequest)
-		server = &http.Server{
-			Addr:    s.addr,
-			Handler: handler,
-			// ReadTimeout:    server.HTTPTimeout,
-			// WriteTimeout:   server.HTTPTimeout,
-		}
-		server.SetKeepAlivesEnabled(true)
+		httpServer = newHTTPServer(s.addr, handler)
+		httpServer.SetKeepAlivesEnabled(true)
 		s.lock.Lock()
-		s.server = server
+		s.server = httpServer
 		s.lock.Unlock()
-		err = server.Serve(tls.NewListener(s.streamListener, config))
+		err = httpServer.Serve(tls.NewListener(s.streamListener, config))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !s.IsClosed() {
 			log.Errorf("http.server.Serve(addr{%s}) = err:%+v", s.addr, perrors.WithStack(err))
 		}
