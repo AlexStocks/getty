@@ -827,8 +827,24 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 		return totalSize, nil
 	}
 
+	chunkedTCP := false
+	var tcpConn *gettyTCPConn
+	if leftPackageSize > maxPacketLen {
+		if tc, ok := conn.(*gettyTCPConn); ok {
+			tcpConn = tc
+			chunkedTCP = true
+		}
+	}
+
+	sendChunk := func(chunk []byte) (int, error) {
+		if chunkedTCP {
+			return tcpConn.send(chunk, false)
+		}
+		return conn.Send(chunk)
+	}
+
 	for leftPackageSize > maxPacketLen {
-		n, err := conn.Send(pkg[writeSize:(writeSize + maxPacketLen)])
+		n, err := sendChunk(pkg[writeSize:(writeSize + maxPacketLen)])
 		if err != nil {
 			return writeSize + n, perrors.Wrapf(err, "s.Connection.Write(pkg len:%d)", len(pkg))
 		}
@@ -840,9 +856,15 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 		return writeSize, nil
 	}
 
-	n, err := conn.Send(pkg[writeSize:])
+	n, err := sendChunk(pkg[writeSize:])
 	if err != nil {
 		return writeSize + n, perrors.Wrapf(err, "s.Connection.Write(pkg len:%d)", len(pkg))
+	}
+	// Count one logical package only after all chunks succeed. On a mid-loop
+	// error, writeBytes already reflects the bytes sent by earlier chunks while
+	// writePkgNum intentionally remains unchanged for the incomplete package.
+	if chunkedTCP {
+		tcpConn.IncWritePkgNum()
 	}
 
 	return totalSize, nil

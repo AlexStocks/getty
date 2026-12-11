@@ -130,9 +130,9 @@ type gettyConn struct {
 	// stateful and must not be treated like a raw connection.
 	codecEnabled  bool
 	readBytes     uatomic.Uint32   // read bytes
-	writeBytes    uatomic.Uint32   // write bytes
+	writeBytes    uatomic.Uint32   // bytes written per underlying send (includes completed chunks on partial WriteBytes failure)
 	readPkgNum    uatomic.Uint32   // recv pkg number
-	writePkgNum   uatomic.Uint32   // send pkg number
+	writePkgNum   uatomic.Uint32   // completed logical packages sent (not incremented if a chunked WriteBytes fails mid-way)
 	active        uatomic.Int64    // last active, in milliseconds
 	rTimeout      uatomic.Duration // network current limiting
 	wTimeout      uatomic.Duration
@@ -814,6 +814,10 @@ var buffersScratchPool = sync.Pool{
 
 // Send writes a single payload or a batch to the TCP connection.
 func (t *gettyTCPConn) Send(pkg any) (int, error) {
+	return t.send(pkg, true)
+}
+
+func (t *gettyTCPConn) send(pkg any, countPkg bool) (int, error) {
 	if t.codecBroken.Load() {
 		return 0, perrors.WithStack(ErrCodecStreamBroken)
 	}
@@ -831,10 +835,14 @@ func (t *gettyTCPConn) Send(pkg any) (int, error) {
 		switch p := pkg.(type) {
 		case [][]byte:
 			t.writeBytes.Add(uint32(n))
-			t.writePkgNum.Add(uint32(len(p)))
+			if countPkg {
+				t.writePkgNum.Add(uint32(len(p)))
+			}
 		case []byte:
 			t.writeBytes.Add(uint32(len(p)))
-			t.writePkgNum.Add(1)
+			if countPkg {
+				t.writePkgNum.Add(1)
+			}
 		}
 	}
 	if log.IsDebugEnabled() {
