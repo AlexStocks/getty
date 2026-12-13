@@ -44,7 +44,7 @@ func closeClientPoolSession(t *testing.T, c *client, reset bool) *session {
 	c.Lock()
 	c.ssMap[s] = struct{}{}
 	c.Unlock()
-	s.run()
+	_ = s.run()
 
 	waitForReset(t, closed)
 	if reset {

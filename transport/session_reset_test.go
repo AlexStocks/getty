@@ -154,7 +154,7 @@ func TestResetCallbackContract(t *testing.T) {
 				case "writer":
 					_, _, _ = ss.WritePkg("payload", 0)
 				default:
-					ss.run()
+					_ = ss.run()
 				}
 			}()
 			var req request

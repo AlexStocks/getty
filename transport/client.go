@@ -33,7 +33,6 @@ import (
 	gxbytes "github.com/dubbogo/gost/bytes"
 	gxnet "github.com/dubbogo/gost/net"
 	gxsync "github.com/dubbogo/gost/sync"
-	gxtime "github.com/dubbogo/gost/time"
 
 	"github.com/gorilla/websocket"
 
@@ -456,7 +455,10 @@ func (c *client) connect() bool {
 		// (AlexStocks/getty issue #121 defect 3).
 		ss.SetAttribute(sessionClientKey, c)
 		ss.SetAttribute(ignoreReconnectKey, false)
-		ss.(*session).run()
+		// A run error means the heartbeat could not start and the session is
+		// already closed; clientSessionActive below reports it as a failed
+		// connect.
+		_ = ss.(*session).run()
 		c.Lock()
 		if c.ssMap == nil {
 			// the pool is gone (client.stop() already ran): drop the reconnect
@@ -649,10 +651,15 @@ func (c *client) reConnect() {
 			backOffTimes = maxBackOffTimes
 		}
 		backoff := time.Duration(int64(backOffTimes) * int64(reconnectInterval))
+		// #189: gxtime.After returns a nil channel when the timer wheel refuses
+		// the timer (its action queue is full), and this select would then wait
+		// for c.done alone, leaving the pool short. Use a runtime timer.
+		timer := time.NewTimer(backoff)
 		select {
 		case <-c.done:
+			timer.Stop()
 			return
-		case <-gxtime.After(backoff):
+		case <-timer.C:
 		}
 	}
 }

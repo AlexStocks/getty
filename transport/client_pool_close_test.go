@@ -47,7 +47,7 @@ func TestClientCloseDuringCallbackReset(t *testing.T) {
 		},
 	})
 	c.ssMap[s] = struct{}{}
-	s.run()
+	_ = s.run()
 
 	var resetDone <-chan error
 	select {

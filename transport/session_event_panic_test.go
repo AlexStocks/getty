@@ -181,7 +181,7 @@ func TestEventCallbackPanicChild(t *testing.T) {
 	healthy.SetWriter(timeoutTestWriter{})
 	healthy.SetCronPeriod(10)
 	healthy.SetReadTimeout(time.Hour)
-	healthy.run()
+	_ = healthy.run()
 	defer func() {
 		healthy.Close()
 		_ = healthyConn.Close()
@@ -222,7 +222,7 @@ func TestEventCallbackPanicChild(t *testing.T) {
 	}
 	registeredClose := make(chan struct{})
 	ss.AddCloseCallback("panic-test", "cleanup", func() { close(registeredClose) })
-	ss.run()
+	_ = ss.run()
 	// Panic handling itself must close the socket, stop the read loop and
 	// release lifecycle work before an external Reset is allowed to help.
 	done := make(chan struct{})

@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"net"
 	"net/http"
 	"os"
@@ -30,12 +31,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 import (
 	gxnet "github.com/dubbogo/gost/net"
 	gxsync "github.com/dubbogo/gost/sync"
-	gxtime "github.com/dubbogo/gost/time"
 
 	"github.com/gorilla/websocket"
 
@@ -125,6 +126,8 @@ type server struct {
 	startupSem chan struct{}
 	// initializing counts active TCP/UDP initialization callbacks under lock.
 	initializing int
+	// rejections bounds logging across concurrent TCP session startups.
+	rejections rejectionLogLimiter
 }
 
 func (s *server) init(opts ...ServerOption) {
@@ -138,6 +141,7 @@ func newServer(t EndPointType, opts ...ServerOption) *server {
 		endPointID:   serverID.Add(1),
 		endPointType: t,
 		done:         make(chan struct{}),
+		rejections:   rejectionLogLimiter{interval: rejectionLogInterval},
 	}
 	s.doneCtx, s.doneCancel = context.WithCancel(context.Background())
 	s.tlsHandshakeTimeout = defaultTLSHandshakeTimeout
@@ -475,6 +479,55 @@ func callNewSession(cb NewSessionCallback, ss Session) (err error) {
 	return cb(ss)
 }
 
+const rejectionLogInterval = time.Second
+
+// rejectionLogLimiter folds rejections arriving within one interval into the
+// next report so log volume is independent of connection rate.
+type rejectionLogLimiter struct {
+	mu         sync.Mutex
+	interval   time.Duration
+	next       time.Time
+	suppressed int
+	total      int
+}
+
+func (l *rejectionLogLimiter) allow(now time.Time) (suppressed, total int, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.total++
+	if now.Before(l.next) {
+		l.suppressed++
+		return 0, l.total, false
+	}
+	suppressed, l.suppressed = l.suppressed, 0
+	l.next = now.Add(l.interval)
+	return suppressed, l.total, true
+}
+
+func (s *server) logStartupRejection(conn net.Conn, stage string, err error) {
+	if s.IsClosed() || errors.Is(err, errServerClosed) {
+		return
+	}
+	suppressed, total, ok := s.rejections.allow(time.Now())
+	if !ok {
+		return
+	}
+
+	message := err.Error()
+	if lineEnd := strings.IndexByte(message, '\n'); lineEnd >= 0 {
+		// Keep the stack in a separate, rate-limited diagnostic.
+		log.Debugf("server{%s} rejected connection from %v (%s): %s", s.addr, conn.RemoteAddr(), stage, message)
+		message = message[:lineEnd]
+	}
+	if suppressed == 0 {
+		log.Infof("server{%s} rejected connection from %v (%s): %s", s.addr, conn.RemoteAddr(), stage, message)
+		return
+	}
+	log.Infof("server{%s} rejected connection from %v (%s): %s (+%d suppressed, %d total since start)",
+		s.addr, conn.RemoteAddr(), stage, message, suppressed, total)
+}
+
 // accept accepts a connection, configures its session and runs session startup.
 // If initialization fails before run, it closes the accepted connection.
 // Session startup handles OnOpen failure and shutdown through its own lifecycle.
@@ -534,12 +587,14 @@ func (s *server) startSession(newSession NewSessionCallback, conn net.Conn) (Ses
 		// it is blocking. A handshake started from another goroutine is also
 		// interrupted by doneCtx, so the shortened wait does not delay shutdown.
 		if err := s.invokeInitCallback(func() error { return s.handshakeSession(tlsConn) }); err != nil {
+			s.logStartupRejection(conn, "TLS handshake", err)
 			return nil, err
 		}
 	}
 
 	ss := newTCPSession(conn, s)
 	if err := s.initSession(newSession, ss); err != nil {
+		s.logStartupRejection(conn, "session initialization", err)
 		return nil, err
 	}
 
@@ -599,11 +654,6 @@ func (s *server) serveAcceptedConn(newSession NewSessionCallback, conn net.Conn)
 		defer s.releaseStartup()
 		if _, err := s.startSession(newSession, conn); err != nil {
 			_ = conn.Close()
-			// A shutdown that interrupted startup is not a client failure.
-			if s.IsClosed() || perrors.Cause(err) == errServerClosed {
-				return
-			}
-			log.Errorf("server{%s}.newSession() = err {%s}", s.addr, perrors.WithStack(err))
 		}
 	}()
 }
@@ -650,6 +700,9 @@ func (s *server) invokeInitCallback(f func() error) error {
 // initSession configures and starts a TCP/UDP session, cleaning up the session
 // if initialization fails before run. The caller also closes the connection on
 // error. Once run starts, its lifecycle handles OnOpen failure and shutdown.
+// A heartbeat that run could not start is returned as an error too (#189): the
+// session is already closed and finishes on its own goroutine, but the event
+// loop must see the failed start (the UDP endpoint has lost its only socket).
 func (s *server) initSession(newSession NewSessionCallback, ss Session) error {
 	candidate := ss.(*session)
 	if !candidate.beginStartup() {
@@ -672,8 +725,7 @@ func (s *server) initSession(newSession NewSessionCallback, ss Session) error {
 		candidate.gc()
 		return err
 	}
-	candidate.run()
-	return nil
+	return candidate.run()
 }
 
 // startEventLoop registers one event loop goroutine. RunEventLoop publishes the
@@ -713,10 +765,15 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				// #130: do not sit out the back-off when the server is closing -
 				// Close() waits for this goroutine, and a full delay would also
 				// let the loop call Accept once more before checking IsClosed().
+				// #189: gxtime.After returns a nil channel when the timer wheel
+				// refuses the timer (its action queue is full), and this select
+				// would then wait for s.done alone. Use a runtime timer.
+				timer := time.NewTimer(delay)
 				select {
 				case <-s.done:
+					timer.Stop()
 					return
-				case <-gxtime.After(delay):
+				case <-timer.C:
 				}
 			}
 			// A startup holds a goroutine and a descriptor until its handshake
@@ -735,6 +792,11 @@ func (s *server) runTCPEventLoop(newSession NewSessionCallback) {
 				// of a normal shutdown rather than a failure to report.
 				if s.IsClosed() {
 					return
+				}
+				if errors.Is(err, errSelfConnect) {
+					// The listener accepted a connection; reset its backoff.
+					delay = 0
+					continue
 				}
 				//	Accept timeouts (per https://github.com/golang/go/issues/45729,
 				//  Timeout() captures the retryable subset of the old Temporary()) are
@@ -890,7 +952,11 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.server.forgetWSConn(transport)
-		log.Warnf("upgrader.Upgrader(http.Request{%#v}) = error:%+v", r, err)
+		reqPath := ""
+		if r.URL != nil {
+			reqPath = r.URL.Path
+		}
+		log.Warnf("upgrader.Upgrade(remoteAddr:%s, path:%q) = error:%+v", r.RemoteAddr, reqPath, err)
 		return
 	}
 	sessionOwnsConn := false
@@ -925,21 +991,57 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 	if ss.maxMsgLen > 0 {
 		conn.SetReadLimit(int64(ss.maxMsgLen))
 	}
-	ss.run()
+	// A failed start has already closed the session; it releases the
+	// connection on its own goroutine.
+	if err := ss.run(); err != nil {
+		log.Warnf("server{%s} failed to start websocket session: %v", s.server.addr, err)
+	}
+}
+
+// gettyErrorLogWriter forwards what an http.Server writes to its ErrorLog to the
+// getty logger, so those lines honour SetLogger instead of going to the
+// standard logger.
+//
+// Lines go out at Info level and are capped in size: the default zap logger
+// attaches a caller and stacktrace to Warn and above, and a public wss port can
+// see many failed handshakes per second, each producing one of these lines.
+type gettyErrorLogWriter struct{}
+
+const maxHTTPErrorLogLen = 512
+
+func (gettyErrorLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\n")
+	if len(msg) > maxHTTPErrorLogLen {
+		cut := maxHTTPErrorLogLen
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "...(truncated)"
+	}
+	log.Info(msg)
+	return len(p), nil
+}
+
+// newHTTPServer builds the http.Server behind a ws or wss server.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:     addr,
+		Handler:  handler,
+		ErrorLog: stdlog.New(gettyErrorLogWriter{}, "", 0),
+		// ReadTimeout:    server.HTTPTimeout,
+		// WriteTimeout:   server.HTTPTimeout,
+	}
 }
 
 func (s *server) runWSEventLoop(newSession NewSessionCallback, config *tls.Config) {
 	handler := newWSHandler(s, newSession)
 	handler.HandleFunc(s.path, handler.serveWSRequest)
-	httpServer := &http.Server{
-		Addr:              s.addr,
-		Handler:           handler,
-		ReadHeaderTimeout: s.readHeaderTimeout,
-		IdleTimeout:       s.idleTimeout,
-		ConnState:         s.trackHTTPConn,
-		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
-			return context.WithValue(ctx, wsServerConnKey{}, conn)
-		},
+	httpServer := newHTTPServer(s.addr, handler)
+	httpServer.ReadHeaderTimeout = s.readHeaderTimeout
+	httpServer.IdleTimeout = s.idleTimeout
+	httpServer.ConnState = s.trackHTTPConn
+	httpServer.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		return context.WithValue(ctx, wsServerConnKey{}, conn)
 	}
 	s.lock.Lock()
 	if s.IsClosed() {
