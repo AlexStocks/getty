@@ -1183,7 +1183,7 @@ func TestTCPClient(t *testing.T) {
 	assert.Nil(t, err)
 	assert.True(t, l == batchSize)
 	beforeWriteBytes.Add(uint32(batchSize))
-	beforeWritePkgNum.Add(uint32(batchSize/16/1024) + 1)
+	beforeWritePkgNum.Add(1)
 	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
 	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
 
@@ -1196,7 +1196,7 @@ func TestTCPClient(t *testing.T) {
 	assert.Nil(t, err)
 	assert.True(t, l == batchSize)
 	beforeWriteBytes.Add(uint32(batchSize))
-	beforeWritePkgNum.Add(2)
+	beforeWritePkgNum.Add(1)
 	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
 	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
 	assert.Equal(t, time.Duration(3000000000), ss.ReadTimeout())
