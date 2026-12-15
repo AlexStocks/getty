@@ -18,6 +18,7 @@
 package getty
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -26,8 +27,6 @@ import (
 )
 
 import (
-	"github.com/gorilla/websocket"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -97,13 +96,18 @@ func TestWSUpgradeFailureLogOmitsRequestSecrets(t *testing.T) {
 	logutil.SetLogger(capture)
 	defer logutil.SetLogger(prev)
 
-	handler := &wsHandler{
-		server:   &server{ServerOptions: ServerOptions{addr: "127.0.0.1:0"}},
-		upgrader: websocket.Upgrader{},
-	}
+	srv := newServer(WS_SERVER, WithWebsocketServerPath("/ws-health/"))
+	defer srv.Close()
+	handler := newWSHandler(srv, func(Session) error {
+		t.Fatal("an invalid upgrade must not start a session")
+		return nil
+	})
 	handler.HandleFunc("/ws-health/", handler.serveWSRequest)
 
+	transport, peer := net.Pipe()
+	t.Cleanup(func() { _ = transport.Close(); _ = peer.Close() })
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/ws-health/%0aFAKE", nil)
+	req = req.WithContext(context.WithValue(req.Context(), wsServerConnKey{}, transport))
 	req.RemoteAddr = "192.0.2.10:54321"
 	req.Header.Set("Authorization", "Bearer super-secret-token")
 	req.Header.Set("Cookie", "session=secret-cookie-value")
@@ -111,6 +115,8 @@ func TestWSUpgradeFailureLogOmitsRequestSecrets(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Empty(t, srv.wsConns, "failed upgrade must unregister the connection")
 	assert.True(t, capture.contains("192.0.2.10:54321"), "expected RemoteAddr in log: %v", capture.snapshot())
 	assert.True(t, capture.contains(`path:"/ws-health/\nFAKE"`), "expected escaped URL path in log: %v", capture.snapshot())
 	assert.False(t, capture.contains("\nFAKE"), "raw newline injected into log: %v", capture.snapshot())

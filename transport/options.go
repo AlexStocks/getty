@@ -36,10 +36,13 @@ type ServerOptions struct {
 	// maxConcurrentStartups bounds the accepted connections starting up at once.
 	maxConcurrentStartups int
 	// websocket
-	path       string
-	cert       string
-	privateKey string
-	caCert     string
+	path              string
+	cert              string
+	privateKey        string
+	caCert            string
+	readHeaderTimeout time.Duration
+	idleTimeout       time.Duration
+	handshakeTimeout  time.Duration
 	// task queue
 	tPool gxsync.GenericTaskPool
 }
@@ -80,6 +83,33 @@ func WithServerMaxConcurrentStartups(n int) ServerOption {
 func WithWebsocketServerPath(path string) ServerOption {
 	return func(o *ServerOptions) {
 		o.path = path
+	}
+}
+
+// WithWebsocketServerReadHeaderTimeout 设置读取 HTTP 请求头的时限，默认 5 秒。仅接受正值。
+func WithWebsocketServerReadHeaderTimeout(timeout time.Duration) ServerOption {
+	return func(o *ServerOptions) {
+		if timeout > 0 {
+			o.readHeaderTimeout = timeout
+		}
+	}
+}
+
+// WithWebsocketServerIdleTimeout 设置 HTTP 长连接等待下一次请求的时限，默认 1 分钟。仅接受正值。
+func WithWebsocketServerIdleTimeout(timeout time.Duration) ServerOption {
+	return func(o *ServerOptions) {
+		if timeout > 0 {
+			o.idleTimeout = timeout
+		}
+	}
+}
+
+// WithWebsocketServerHandshakeTimeout 设置写入 WebSocket 升级响应的时限，默认 5 秒。仅接受正值。
+func WithWebsocketServerHandshakeTimeout(timeout time.Duration) ServerOption {
+	return func(o *ServerOptions) {
+		if timeout > 0 {
+			o.handshakeTimeout = timeout
+		}
 	}
 }
 

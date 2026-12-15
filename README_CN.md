@@ -457,9 +457,11 @@ accept goroutine 上。已建立 TCP 连接但不发 ClientHello 的 TLS 客户�
 都还在握手或回调里时，accept 循环会暂停接受新连接直到其中一个完成，后续连接会留在
 listener backlog 中等待，而不是各自占用一个 goroutine 和一个文件描述符。
 
-WS/WSS 回调运行在 HTTP handler goroutine 中，不属于服务端事件循环等待组，
-保留原有的事件循环等待行为。该等待不包含升级后已被接管（hijacked）的
-WebSocket 连接及其 handler；应用仍需按需关闭已建立的会话。
+对于 WS/WSS，`Server.Close()` 给 HTTP 请求一秒钟完成处理，随后强制关闭剩余的
+HTTP 连接。服务器另有一秒钟向已升级的 WebSocket 连接尽力发送 Close 帧，之后直接
+关闭传输层，以免等待写入 TLS close_notify。会话回调可以异步完成。若关闭发生在
+`NewSessionCallback` 期间，回调返回后会清理会话。并发调用 `Close()` 时，
+后续调用可能会在首次调用完成关闭前返回。
 
 #### 事件循环
 
@@ -467,7 +469,19 @@ WebSocket 连接及其 handler；应用仍需按需关闭已建立的会话。
 
 ```go
 func (s *server) RunEventLoop(newSession NewSessionCallback) {
+    if s.IsClosed() {
+        return
+    }
+
+    var wssConfig *tls.Config
+    if s.endPointType == WSS_SERVER {
+        wssConfig = s.buildWSSTLSConfig()
+    }
+
     if err := s.listen(); err != nil {
+        if perrors.Cause(err) == errServerClosed {
+            return
+        }
         panic(fmt.Errorf("server.listen() = error:%+v", perrors.WithStack(err)))
     }
 
@@ -476,10 +490,8 @@ func (s *server) RunEventLoop(newSession NewSessionCallback) {
         s.runTCPEventLoop(newSession)
     case UDP_ENDPOINT:
         s.runUDPEventLoop(newSession)
-    case WS_SERVER:
-        s.runWSEventLoop(newSession)
-    case WSS_SERVER:
-        s.runWSSEventLoop(newSession)
+    case WS_SERVER, WSS_SERVER:
+        s.runWSEventLoop(newSession, wssConfig)
     default:
         panic(fmt.Sprintf("illegal server type %s", s.endPointType.String()))
     }
@@ -498,9 +510,14 @@ Getty 使用函数式选项模式来配置服务器和客户端，提供了灵�
 
 **WebSocket 配置**
 - **`WithWebsocketServerPath(path string)`**: 设置 WebSocket 请求路径
+- `WithWebsocketServerReadHeaderTimeout(d)` 限制读取 HTTP 请求头和完成 WSS TLS 握手的时间，默认 5 秒。
+- `WithWebsocketServerIdleTimeout(d)` 限制 HTTP 长连接等待下一次请求的时间，默认 1 分钟。
+- `WithWebsocketServerHandshakeTimeout(d)` 限制写入 WebSocket 升级响应的时间，默认 5 秒。
 - **`WithWebsocketServerCert(cert string)`**: 设置服务器证书文件
 - **`WithWebsocketServerPrivateKey(key string)`**: 设置服务器私钥文件
 - **`WithWebsocketServerRootCert(cert string)`**: 设置根证书文件
+
+超时选项接受正数 `time.Duration`。升级成功后，WebSocket 会话使用自身的读写超时。
 
 **TLS 配置**
 - **`WithServerSslEnabled(sslEnabled bool)`**: 启用/禁用 SSL
