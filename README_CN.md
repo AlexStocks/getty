@@ -545,7 +545,7 @@ Getty 使用函数式选项模式来配置服务器和客户端，提供了灵�
 
 Getty 通过所配置任务池的 `AddTaskAlways()` 提交 `OnMessage` 和 `OnCron` 回调；
 `OnOpen`、`OnError` 和 `OnClose` 直接调用，不经过任务池。
-当前依赖 gost v1.13.1 的 `NewTaskPoolSimple` 在池满时会启动临时 goroutine，
+当前依赖 gost v1.15.1 的 `NewTaskPoolSimple` 在池满时会启动临时 goroutine，
 因此池大小不构成严格的 `OnMessage` 和 `OnCron` 并发上限或在途消息总量上限，即使设置为 1
 也一样。
 

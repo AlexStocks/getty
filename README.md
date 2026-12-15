@@ -556,7 +556,7 @@ sessions use their own read and write timeouts.
 
 Getty dispatches `OnMessage` and `OnCron` through the configured pool's
 `AddTaskAlways()` method; `OnOpen`, `OnError` and `OnClose` are invoked directly.
-With the current gost v1.13.1 dependency,
+With the current gost v1.15.1 dependency,
 `NewTaskPoolSimple` can start temporary goroutines when the pool is full. Its size
 is therefore not a strict limit on concurrent `OnMessage` and `OnCron` callbacks
 or total in-flight messages, even when set to 1.
