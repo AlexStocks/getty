@@ -75,6 +75,7 @@ var ErrCodecStreamBroken = errors.New("getty: codec stream is broken, connection
 // stopped reading: wTimeout is the poll interval, and a write attempt that
 // makes no progress for CodecStallTimeout breaks the stream, while a slow but
 // draining peer is waited on indefinitely.
+// TLS 写超时后连接无法继续写入，首次写超时就会终止压缩流。
 //
 // Set it to 0 to disable stall detection (a peer that dies mid-block then
 // blocks the read until the session is closed). It is copied per connection
@@ -615,13 +616,13 @@ func (r *codecPollingReader) fill() error {
 // hard wTimeout over a whole compressed burst would break connections whose
 // peer is merely slow. So write deadlines are owned here, wTimeout acts as a
 // poll interval, and a timeout is absorbed as long as the last attempt made
-// progress recently; only zero progress for codecStallTimeout (a peer that
-// genuinely stopped reading) or a shutdown surfaces the timeout, which the
-// codec latches and codecIOError turns into ErrCodecStreamBroken.
+// progress recently. A stalled peer, shutdown, or a timeout from the
+// transport that cannot be retried surfaces an error, which the codec latches
+// and codecIOError turns into ErrCodecStreamBroken.
 //
-// A partial conn.Write on timeout is resumed from the exact position, which is
-// only safe because this layer owns the byte position - callers above the
-// codec could never retry a partial write without desynchronizing the stream.
+// For a retryable plain TCP timeout, writing resumes at the exact byte where
+// the last attempt stopped. This layer owns that position. A TLS write timeout
+// ends the send even if some bytes were written.
 type codecPollingWriter struct {
 	t *gettyTCPConn
 }
@@ -631,6 +632,7 @@ func (w *codecPollingWriter) Write(p []byte) (int, error) {
 	written := 0
 	lastProgress := time.Now()
 	for written < len(p) {
+		var deadline time.Time
 		if timeout := t.wTimeout.Load(); timeout > 0 {
 			// the poll must wake up no later than the stall deadline, otherwise
 			// a wTimeout larger than codecStallTimeout would delay stall
@@ -643,7 +645,8 @@ func (w *codecPollingWriter) Write(p []byte) (int, error) {
 			// Set Deadline every time, since golang has fixed the performance issue
 			// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
 			currentTime := time.Now()
-			if err := t.conn.SetWriteDeadline(currentTime.Add(timeout)); err != nil {
+			deadline = currentTime.Add(timeout)
+			if err := t.conn.SetWriteDeadline(deadline); err != nil {
 				return written, err
 			}
 			t.wLastDeadline.Store(currentTime.UnixNano())
@@ -657,7 +660,13 @@ func (w *codecPollingWriter) Write(p []byte) (int, error) {
 		if err == nil {
 			continue
 		}
-		if !isTimeoutError(err) {
+		if _, isTLS := t.conn.(*tls.Conn); isTLS || !isTimeoutError(err) {
+			return written, err
+		}
+		// 包装连接可能隐藏 TLS 类型。新期限尚未到达就再次返回零字节超时，
+		// 表明此次超时并非由本轮期限触发，继续轮询可能导致空转。
+		// 未设置写期限时 deadline 为零，不使用此时间判断。
+		if n == 0 && time.Now().Before(deadline) {
 			return written, err
 		}
 		if t.codecBroken.Load() || t.closing.Load() || t.sessionClosing() {
@@ -731,7 +740,12 @@ func (t *gettyTCPConn) codecIOError(err error) error {
 	}
 
 	t.codecBroken.Store(true)
-	_ = t.conn.Close()
+	conn := t.conn
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		// 损坏的流直接关闭底层连接，避免 TLS Close 再次阻塞在告警写入上。
+		conn = tlsConn.NetConn()
+	}
+	_ = conn.Close()
 	return perrors.Wrapf(ErrCodecStreamBroken, "codec stream stalled: %v", err)
 }
 
