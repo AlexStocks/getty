@@ -87,10 +87,13 @@ type EventListener interface {
 	OnError(Session, error)
 
 	// OnCron is invoked periodically; its period can be set by
-	// (Session).SetCronPeriod. Getty recovers and logs panics and closes the
-	// faulty session, including when a task pool is configured. A client session
-	// may then follow the normal reconnect behavior. Other sessions and timers
-	// keep running.
+	// (Session).SetCronPeriod. Without a task pool, a heartbeat runs off the
+	// timer wheel and skips ticks while its previous run is still active.
+	// Callbacks for different sessions may run concurrently, so a shared
+	// EventListener must synchronize access to mutable state. Getty recovers
+	// and logs panics and closes the faulty session, including when a task
+	// pool is configured. A client session may then follow the normal reconnect
+	// behavior. Other sessions and timers keep running.
 	OnCron(Session)
 
 	// OnMessage invoked when getty received a package. Pls attention that do not handle long time

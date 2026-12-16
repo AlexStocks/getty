@@ -237,6 +237,7 @@ func (l *sessionLifecycle) wait() {
 type heartbeatContext struct {
 	session   *session
 	lifecycle *sessionLifecycle
+	running   uatomic.Bool
 }
 
 func newSession(endPoint EndPoint, conn Connection) *session {
@@ -1006,18 +1007,16 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	// and since gost v1.15.1 Timer.Stop silently drops its delete when the
 	// wheel's action queue is full. Report a closed lifecycle here, on the
 	// wheel goroutine, so the wheel removes the node itself within one period.
-	// The check inside f cannot do this: f may run later on a task pool.
+	// The check inside run cannot do this: run executes off the timer wheel.
 	if ctx.lifecycle.isClosed() {
 		return ErrSessionClosed
 	}
 	ss := ctx.session
 
-	f := func() {
-		if !ctx.lifecycle.acquire() {
+	run := func() {
+		if ctx.lifecycle.isClosed() {
 			return
 		}
-		defer ctx.lifecycle.release()
-
 		ss.lock.RLock()
 		conn := ss.Connection
 		listener := ss.listener
@@ -1047,7 +1046,6 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 		}
 	}
 
-	// if enable task pool, run @f asynchronously.
 	ss.lock.RLock()
 	endPoint := ss.endPoint
 	ss.lock.RUnlock()
@@ -1055,10 +1053,31 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 		return ErrSessionClosed
 	}
 	if taskPool := endPoint.GetTaskPool(); taskPool != nil {
-		taskPool.AddTaskAlways(f)
+		taskPool.AddTaskAlways(func() {
+			if !ctx.lifecycle.acquire() {
+				return
+			}
+			defer ctx.lifecycle.release()
+			run()
+		})
 		return nil
 	}
-	f()
+	// Never run a potentially blocking ping or OnCron on the shared wheel.
+	// Skip ticks while this timer's previous callback is still in flight,
+	// and acquire the lifecycle before spawning so Reset/ResetAsync fences
+	// the goroutine even if it has not started running yet.
+	if !ctx.running.CompareAndSwap(false, true) {
+		return nil
+	}
+	if !ctx.lifecycle.acquire() {
+		ctx.running.Store(false)
+		return ErrSessionClosed
+	}
+	go func() {
+		defer ctx.lifecycle.release()
+		defer ctx.running.Store(false)
+		run()
+	}()
 	return nil
 }
 

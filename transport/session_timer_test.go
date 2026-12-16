@@ -198,6 +198,9 @@ func TestHeartbeatStopsAfterClose(t *testing.T) {
 	if err := heartbeat(0, time.Time{}, ctx); err != nil {
 		t.Fatalf("heartbeat of an open session = %v, want nil", err)
 	}
+	if !waitUntil(time.Second, func() bool { return listener.crons.Load() == 1 }) {
+		t.Fatal("first heartbeat did not reach OnCron")
+	}
 	ss.Close()
 	if ss.endPoint == nil {
 		t.Fatal("Close cleared endPoint; the test no longer covers the Close-only path")
