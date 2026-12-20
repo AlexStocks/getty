@@ -53,7 +53,7 @@ func isComparable(v any) bool {
 	if v == nil {
 		return true
 	}
-	return reflect.TypeOf(v).Comparable()
+	return reflect.ValueOf(v).Comparable()
 }
 
 // Add adds a new callback function to the callback linked list

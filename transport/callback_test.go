@@ -138,8 +138,9 @@ func TestCallbackInvokePanicPropagation(t *testing.T) {
 
 func TestCallbackNonComparableTypes(t *testing.T) {
 	cb := &callbacks{}
+	type wrappedValue struct{ value any }
 
-	// Test with non-comparable types (slice, map, function)
+	// Test values that cannot be compared, including through interface fields.
 	nonComparableTypes := []struct {
 		name     string
 		handler  any
@@ -153,6 +154,9 @@ func TestCallbackNonComparableTypes(t *testing.T) {
 		{"map_key", "handler", map[string]int{"a": 1}, false},
 		{"func_key", "handler", func() {}, false},
 		{"both_non_comparable", []int{1}, map[string]int{"a": 1}, false},
+		{"wrapped_slice_handler", wrappedValue{value: []int{1}}, "key", false},
+		{"wrapped_map_key", "handler", wrappedValue{value: map[string]int{"a": 1}}, false},
+		{"wrapped_comparable_key", "handler", wrappedValue{value: "key"}, true},
 		{"comparable_types", "handler", "key", true},
 		{"nil_values", nil, nil, true},
 		{"mixed_comparable", "handler", 123, true},
