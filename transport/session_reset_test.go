@@ -396,10 +396,12 @@ func TestResetAcrossSessions(t *testing.T) {
 			}
 			a := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
 			returned := make(chan struct{})
-			a.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) { b.Reset() }})
+			a.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) {
+				b.Reset()
+				close(returned)
+			}})
 			ctx := &heartbeatContext{session: a, lifecycle: a.lifecycle}
 			go func() {
-				defer close(returned)
 				_ = heartbeat(0, time.Time{}, ctx)
 			}()
 			waitForReset(t, conn.entered)
