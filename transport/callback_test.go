@@ -117,23 +117,24 @@ func TestCallback(t *testing.T) {
 	}
 }
 
-func TestCallbackInvokePanicPropagation(t *testing.T) {
+func TestCallbackInvokeContinuesAfterPanic(t *testing.T) {
 	cb := &callbacks{}
-	cb.Add("h", "k1", func() { panic("boom") })
+	secondRan := false
+	fourthRan := false
 
-	// Test that panic is propagated (not swallowed by Invoke)
-	defer func() {
-		if r := recover(); r != nil {
-			if r != "boom" {
-				t.Errorf("Expected panic 'boom', got %v", r)
-			}
-		} else {
-			t.Errorf("Expected panic to be propagated, but it was swallowed")
-		}
-	}()
+	cb.Add("h", "first", func() { panic("first boom") })
+	cb.Add("h", "second", func() { secondRan = true })
+	cb.Add("h", "third", func() { panic("third boom") })
+	cb.Add("h", "fourth", func() { fourthRan = true })
 
-	// This should panic and be caught by the defer above
 	cb.Invoke()
+
+	if !secondRan {
+		t.Error("expected callback after the first panic to run")
+	}
+	if !fourthRan {
+		t.Error("expected callback after another panic to run")
+	}
 }
 
 func TestCallbackNonComparableTypes(t *testing.T) {
