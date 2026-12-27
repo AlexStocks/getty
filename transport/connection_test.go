@@ -899,7 +899,7 @@ func TestCodecSendSlowPeerBeyondWriteTimeoutSurvives(t *testing.T) {
 // raw connection a read timeout is still a benign, retryable net.Error - it is
 // the poll that lets session.handleTCPPackage notice a closed session.
 func TestRawConnRecvTimeoutStaysRetryable(t *testing.T) {
-	client, _ := newTCPConnPair(t)
+	client, server := newTCPConnPair(t)
 	client.SetReadTimeout(50 * time.Millisecond)
 
 	_, err := client.recv(make([]byte, 64))
@@ -916,6 +916,15 @@ func TestRawConnRecvTimeoutStaysRetryable(t *testing.T) {
 	if client.codecBroken.Load() {
 		t.Fatal("raw conn was latched as broken")
 	}
+	client.SetReadTimeout(time.Second)
+	if _, err := server.Send([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var next [1]byte
+	if n, err := client.recv(next[:]); err != nil || n != 1 || next[0] != 'x' {
+		t.Fatalf("read after idle poll: n=%d byte=%q err=%v", n, next[0], err)
+	}
+
 }
 
 // TestCodecRecvPeerCloseKeepsErrorIdentity pins the deliberate scope of the
@@ -1350,5 +1359,72 @@ func TestConnectionSendLogsWhenTheInstalledLoggerReportsDebug(t *testing.T) {
 
 	if got := atomic.LoadInt32(&recorder.debugfCalls); got == 0 {
 		t.Fatal("Send built no debug record although the installed logger reports debug enabled")
+	}
+}
+
+// Successful decoder output and idle polling are both normal receive events.
+type idlePollConn struct{ eofDataNetConn }
+
+func (*idlePollConn) Read([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
+
+func BenchmarkTCPIdlePoll(b *testing.B) {
+	c := newGettyTCPConn(&idlePollConn{})
+	p := make([]byte, 4096)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.recv(p); err == nil {
+			b.Fatal("expected timeout")
+		}
+	}
+}
+
+type repeatingSnappyConn struct {
+	eofDataNetConn
+	wire   []byte
+	offset int
+}
+
+func (c *repeatingSnappyConn) Read(p []byte) (int, error) {
+	n := copy(p, c.wire[c.offset:])
+	c.offset += n
+	if c.offset == len(c.wire) {
+		c.offset = 0
+	}
+	return n, nil
+}
+
+func BenchmarkTCPSnappyRecv(b *testing.B) {
+	var wire bytes.Buffer
+	w := snappy.NewBufferedWriter(&wire)
+	p := make([]byte, 1024)
+	if _, err := w.Write(p); err != nil {
+		b.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	c := newGettyTCPConn(&repeatingSnappyConn{wire: wire.Bytes()})
+	c.SetCompressType(CompressSnappy)
+	b.SetBytes(int64(len(p)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if n, err := c.recv(p); err != nil || n != len(p) {
+			b.Fatalf("received %d bytes: %v", n, err)
+		}
+	}
+}
+
+func TestTCPReceiveErrorDiagnostics(t *testing.T) {
+	c := newGettyTCPConn(&idlePollConn{})
+	_, err := c.recv(make([]byte, 1))
+	if err != os.ErrDeadlineExceeded {
+		t.Errorf("idle timeout wrapped as %T", err)
+	}
+	terminal := c.codecReadError(net.ErrClosed)
+	if !errors.Is(terminal, net.ErrClosed) {
+		t.Fatalf("lost terminal error: %v", terminal)
+	}
+	if _, ok := terminal.(interface{ StackTrace() perrors.StackTrace }); !ok {
+		t.Errorf("missing diagnostic stack for %T", terminal)
 	}
 }

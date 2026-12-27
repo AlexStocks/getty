@@ -779,7 +779,18 @@ func (t *gettyTCPConn) codecIOError(err error) error {
 // exemption - a timed out write desynchronizes the peer whether we are closing
 // or not.
 func (t *gettyTCPConn) codecReadError(err error) error {
-	if t.codecEnabled && isTimeoutError(err) && t.sessionClosing() {
+	if err == nil {
+		return nil
+	}
+	if !t.codecEnabled {
+		// The raw read loop retries these idle polls immediately. Preserve
+		// the original timeout and reserve stack capture for failures.
+		if e, ok := err.(net.Error); ok && e.Timeout() {
+			return err
+		}
+		return perrors.WithStack(err)
+	}
+	if isTimeoutError(err) && t.sessionClosing() {
 		return perrors.WithStack(err)
 	}
 	return t.codecIOError(err)
