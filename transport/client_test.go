@@ -1137,41 +1137,41 @@ func TestTCPClient(t *testing.T) {
 	assert.Panics(t, func() { ss.SetCompressType(CompressNone) })
 	conn := ss.(*session).Connection.(*gettyTCPConn)
 	assert.True(t, conn.compress == CompressNone)
-	beforeWriteBytes := conn.writeBytes
-	beforeWritePkgNum := conn.writePkgNum
+	beforeWriteBytes := conn.writeBytes.Load()
+	beforeWritePkgNum := conn.writePkgNum.Load()
 	l, err := conn.Send([]byte("hello"))
 	assert.Nil(t, err)
 	assert.True(t, l == 5)
-	beforeWritePkgNum.Add(1)
-	beforeWriteBytes.Add(5)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
+	beforeWritePkgNum += 1
+	beforeWriteBytes += 5
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
 	l, err = ss.WriteBytes([]byte("hello"))
 	assert.Nil(t, err)
 	assert.True(t, l == 5)
-	beforeWriteBytes.Add(5)
-	beforeWritePkgNum.Add(1)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
+	beforeWriteBytes += 5
+	beforeWritePkgNum += 1
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
 	var pkgs [][]byte
 	pkgs = append(pkgs, []byte("hello"), []byte("hello"))
 	l, err = conn.Send(pkgs)
 	assert.Nil(t, err)
 	assert.True(t, l == 10)
-	beforeWritePkgNum.Add(2)
-	beforeWriteBytes.Add(10)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
+	beforeWritePkgNum += 2
+	beforeWriteBytes += 10
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
 	assert.Panics(t, func() { ss.SetCompressType(CompressSnappy) })
 	var anotherPkgs [][]byte
 	anotherPkgs = append(anotherPkgs, []byte("hello"), []byte("hello"))
 	l, err = ss.WriteBytesArray(anotherPkgs...)
 	assert.Nil(t, err)
 	assert.True(t, l == 10)
-	beforeWritePkgNum.Add(2)
-	beforeWriteBytes.Add(10)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
+	beforeWritePkgNum += 2
+	beforeWriteBytes += 10
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
 	assert.True(t, conn.compress == CompressNone)
 
 	batchSize := 128 * 1023
@@ -1182,10 +1182,10 @@ func TestTCPClient(t *testing.T) {
 	l, err = ss.WriteBytes(source)
 	assert.Nil(t, err)
 	assert.True(t, l == batchSize)
-	beforeWriteBytes.Add(uint32(batchSize))
-	beforeWritePkgNum.Add(1)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
+	beforeWriteBytes += uint64(batchSize)
+	beforeWritePkgNum += 1
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
 
 	batchSize = 32 * 1024
 	source = make([]byte, batchSize)
@@ -1195,10 +1195,10 @@ func TestTCPClient(t *testing.T) {
 	l, err = ss.WriteBytes(source)
 	assert.Nil(t, err)
 	assert.True(t, l == batchSize)
-	beforeWriteBytes.Add(uint32(batchSize))
-	beforeWritePkgNum.Add(1)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
+	beforeWriteBytes += uint64(batchSize)
+	beforeWritePkgNum += 1
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
 	assert.Equal(t, time.Duration(3000000000), ss.ReadTimeout())
 	clt.Close()
 	assert.True(t, clt.IsClosed())
@@ -1279,16 +1279,16 @@ func TestUDPClient(t *testing.T) {
 	_, err = udpConn.Send(udpCtx)
 	assert.NotNil(t, err)
 	udpCtx.Pkg = []byte("hello")
-	beforeWriteBytes := udpConn.writeBytes
+	beforeWriteBytes := udpConn.writeBytes.Load()
 	_, err = udpConn.Send(udpCtx)
-	beforeWriteBytes.Add(5)
-	assert.Equal(t, beforeWriteBytes, udpConn.writeBytes)
+	beforeWriteBytes += 5
+	assert.Equal(t, beforeWriteBytes, udpConn.writeBytes.Load())
 	assert.Nil(t, err)
 
-	beforeWritePkgNum := udpConn.writePkgNum
+	beforeWritePkgNum := udpConn.writePkgNum.Load()
 	totalLen, sendLen, err = ss.WritePkg(udpCtx, 0)
-	beforeWritePkgNum.Add(1)
-	assert.Equal(t, beforeWritePkgNum, udpConn.writePkgNum)
+	beforeWritePkgNum += 1
+	assert.Equal(t, beforeWritePkgNum, udpConn.writePkgNum.Load())
 	assert.Nil(t, err)
 	assert.True(t, sendLen == 0)
 	assert.True(t, totalLen == 0)
@@ -1418,22 +1418,22 @@ func TestNewWSClient(t *testing.T) {
 	// assert.Nil(t, err)
 	// active := ss.GetActive()
 	// assert.NotNil(t, active)
-	beforeWriteBytes := conn.writeBytes
+	beforeWriteBytes := conn.writeBytes.Load()
 	_, err = conn.Send([]byte("hello"))
 	assert.Nil(t, err)
-	beforeWriteBytes.Add(5)
-	assert.Equal(t, beforeWriteBytes, conn.writeBytes)
-	beforeWritePkgNum := conn.writePkgNum
+	beforeWriteBytes += 5
+	assert.Equal(t, beforeWriteBytes, conn.writeBytes.Load())
+	beforeWritePkgNum := conn.writePkgNum.Load()
 	l, err = ss.WriteBytes([]byte("hello"))
 	assert.Nil(t, err)
 	assert.True(t, l == 5)
-	beforeWritePkgNum.Add(1)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
+	beforeWritePkgNum += 1
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
 	l, err = ss.WriteBytesArray([]byte("hello"), []byte("hello"))
 	assert.Nil(t, err)
 	assert.True(t, l == 10)
-	beforeWritePkgNum.Add(2)
-	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum)
+	beforeWritePkgNum += 2
+	assert.Equal(t, beforeWritePkgNum, conn.writePkgNum.Load())
 	err = conn.writePing()
 	assert.Nil(t, err)
 
