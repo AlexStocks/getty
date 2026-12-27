@@ -1272,19 +1272,18 @@ func (w *gettyWSConn) updateWriteDeadline(messageType int) error {
 
 // Send writes a binary WebSocket message, serializing its deadline and write.
 func (w *gettyWSConn) Send(pkg any) (int, error) {
-	var (
-		err error
-		ok  bool
-		p   []byte
-	)
-
-	if p, ok = pkg.([]byte); !ok {
+	p, ok := pkg.([]byte)
+	if !ok {
 		return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg)
 	}
+	return w.sendBytes(p)
+}
 
+// sendBytes preserves one message boundary per call without boxing the slice.
+func (w *gettyWSConn) sendBytes(p []byte) (int, error) {
 	// a failed WriteMessage delivers nothing (gorilla discards the frame), so
 	// report 0 written bytes: callers treat the count as the success count.
-	if err = w.threadSafeWriteMessage(websocket.BinaryMessage, p); err != nil {
+	if err := w.threadSafeWriteMessage(websocket.BinaryMessage, p); err != nil {
 		return 0, perrors.WithStack(err)
 	}
 	w.writeBytes.Add((uint32)(len(p)))

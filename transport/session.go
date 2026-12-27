@@ -654,11 +654,11 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 	// produce several independent messages, and the peer's reader - which has
 	// no cross-message buffering - can never reassemble them. WS itself has no
 	// 16 KiB message limit, so the payload goes out as one message.
-	if _, ok := conn.(*gettyWSConn); ok {
+	if ws, ok := conn.(*gettyWSConn); ok {
 		if err := s.checkWebsocketPayload(len(pkg)); err != nil {
 			return 0, perrors.WithStack(err)
 		}
-		lg, err := conn.Send(pkg)
+		lg, err := ws.sendBytes(pkg)
 		if err != nil {
 			return lg, perrors.Wrapf(err, "s.Connection.Write(pkg len:%d)", len(pkg))
 		}
@@ -746,7 +746,7 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	// peer's reader decode only the first package and silently drop the rest.
 	// Send each package on its own and report the bytes accepted so far when
 	// one of the sends fails.
-	if _, ok := conn.(*gettyWSConn); ok {
+	if ws, ok := conn.(*gettyWSConn); ok {
 		// #128: the batch must hold the write lock, not the read lock. A ws
 		// connection serialises one WriteMessage at a time, not the whole loop,
 		// so with a read lock a concurrent Send/WriteBytes could land between
@@ -765,7 +765,7 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 				// one; for the first package the count stays 0
 				return total, perrors.WithStack(err)
 			}
-			lg, err := conn.Send(pkgs[i])
+			lg, err := ws.sendBytes(pkgs[i])
 			total += lg
 			if err != nil {
 				return total, perrors.Wrapf(err, "s.Connection.Write(pkgs num:%d)", len(pkgs))
