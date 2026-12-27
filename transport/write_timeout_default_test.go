@@ -43,3 +43,28 @@ func TestWriteTimeoutPreservesConcurrentDefault(t *testing.T) {
 		}
 	}
 }
+
+type stopDeadlineConn struct {
+	*timeoutTestNetConn
+	deadline time.Time
+}
+
+func (c *stopDeadlineConn) SetWriteDeadline(d time.Time) error { c.deadline = d; return nil }
+
+func TestStopKeepsShortPacketTimeout(t *testing.T) {
+	c := &stopDeadlineConn{timeoutTestNetConn: &timeoutTestNetConn{entered: make(chan *timeoutTestCall, 1)}}
+	s := newTCPSession(c, nil).(*session)
+	c.owner = s.Connection.(*gettyTCPConn)
+	s.SetWriter(timeoutTestWriter{})
+	s.SetWriteTimeout(time.Minute)
+	done := make(chan error, 1)
+	go func() { _, _, err := s.WritePkg("x", time.Second); done <- err }()
+	call := <-c.entered
+	s.Close()
+	deadline := c.deadline
+	close(call.release)
+	waitForReset(t, done)
+	if deadline.After(time.Now().Add(time.Second)) {
+		t.Fatal("stop used the longer default for an in-flight packet")
+	}
+}

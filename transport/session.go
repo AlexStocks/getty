@@ -1596,7 +1596,7 @@ func (s *session) stop() {
 			if err := conn.SetReadDeadline(now.Add(s.ReadTimeout())); err != nil {
 				log.Warnf("failed to set read deadline: %+v", err)
 			}
-			if err := conn.SetWriteDeadline(now.Add(s.WriteTimeout())); err != nil {
+			if err := conn.SetWriteDeadline(now.Add(s.stopWriteTimeout())); err != nil {
 				log.Warnf("failed to set write deadline: %+v", err)
 			}
 		}
@@ -1857,6 +1857,15 @@ func (s *session) ReadTimeout() time.Duration {
 // WriteTimeout mirrors ReadTimeout. Without it the promoted Connection method
 // was called directly, so stop() panicked once gc()/Reset() had nil-ed
 // s.Connection (issue #112).
+// stopWriteTimeout keeps a shorter packet timeout in effect while stopping.
+// Taking packetLock here would wait for the very write we need to interrupt.
+func (s *session) stopWriteTimeout() time.Duration {
+	if c := s.gettyConn(); c != nil {
+		return min(c.wTimeout.Load(), c.WriteTimeout())
+	}
+	return s.WriteTimeout()
+}
+
 func (s *session) WriteTimeout() time.Duration {
 	if s == nil {
 		return time.Duration(0)
