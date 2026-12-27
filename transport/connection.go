@@ -1152,6 +1152,7 @@ type gettyWSConn struct {
 	gettyConn
 	writeLock sync.Mutex
 	readLock  sync.Mutex
+	limited   io.LimitedReader // only used under readLock
 	// streamStarted is set by the first read/write and freezes the compression
 	// configuration, mirroring the gettyTCPConn contract: gorilla's
 	// EnableWriteCompression/SetCompressionLevel are plain field writes that
@@ -1365,6 +1366,9 @@ func (w *gettyWSConn) threadSafeReadMessage(maxMsgLen int32) (int, []byte, error
 	w.readLock.Lock()
 	defer w.readLock.Unlock()
 	w.streamStarted.Store(true)
+	// The session takes one limit snapshot per message. Apply it here,
+	// including zero to clear an earlier limit, before reading any frame.
+	w.conn.SetReadLimit(int64(maxMsgLen))
 	messageType, reader, err := w.conn.NextReader()
 	if err != nil {
 		return messageType, nil, err
@@ -1372,9 +1376,11 @@ func (w *gettyWSConn) threadSafeReadMessage(maxMsgLen int32) (int, []byte, error
 	if maxMsgLen > 0 {
 		// One extra byte distinguishes a message at the limit from an oversized
 		// one without reading or allocating the rest of the decompressed data.
-		reader = io.LimitReader(reader, int64(maxMsgLen)+1)
+		w.limited = io.LimitedReader{R: reader, N: int64(maxMsgLen) + 1}
+		reader = &w.limited
 	}
 	readBytes, err := io.ReadAll(reader)
+	w.limited.R = nil // release the message reader on success and error
 	if err != nil {
 		return messageType, nil, err
 	}
