@@ -679,9 +679,14 @@ func (c *client) stop() {
 // Draining sessions still belong to this client and must be interrupted.
 func (c *client) closeMember(s *session) {
 	s.lock.RLock()
-	owner, generation := s.endPoint, s.lifecycle
+	owner, generation, once := s.endPoint, s.lifecycle, s.once
 	s.lock.RUnlock()
-	if owner != c || !generation.TryAcquire() {
+	if owner != c {
+		return
+	}
+	if !generation.TryAcquire() {
+		// ResetAsync has closed admission but its worker may not have run yet.
+		s.stopGeneration(once, generation)
 		return
 	}
 	defer generation.Release()

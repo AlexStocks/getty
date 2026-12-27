@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -63,6 +64,12 @@ func (s *session) stop() {
 	s.lock.RLock()
 	once, generation := s.once, s.lifecycle
 	s.lock.RUnlock()
+	s.stopGeneration(once, generation)
+}
+
+// Reset cannot replace these fields until the captured Once has completed.
+// A delayed caller can therefore join that stop without closing a new session.
+func (s *session) stopGeneration(once *sync.Once, generation *lc.Lifecycle) {
 	once.Do(func() {
 		s.lock.RLock()
 		pending := s.pendingAdmission
