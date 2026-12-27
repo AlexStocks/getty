@@ -76,3 +76,28 @@ func BenchmarkTCPBatchAfterWarmup(b *testing.B) {
 		})
 	}
 }
+
+// Inspect the exact slice returned by each write. A sync.Pool.Get may give
+// the test a different entry, especially with the race detector enabled.
+func TestRawBatchRestoresScratchAfterPartialFailure(t *testing.T) {
+	scratch := make([][]byte, 0, 8)
+	slots := scratch[:cap(scratch)]
+	p := [][]byte{[]byte("abc"), []byte("def"), []byte("ghi")}
+	for _, prefix := range []int{1, 3} {
+		n, err := writeRawBatch(&partialWriteNetConn{prefix: prefix}, &scratch, p)
+		if err == nil || n != int64(prefix) {
+			t.Fatalf("partial write = %d, %v", n, err)
+		}
+		if len(scratch) != 0 || cap(scratch) != len(slots) || &scratch[:1][0] != &slots[0] {
+			t.Fatal("scratch did not return to its original start")
+		}
+		for i, slot := range slots {
+			if slot != nil {
+				t.Fatalf("slot %d retained payload", i)
+			}
+		}
+	}
+	if n, err := writeRawBatch(&eofDataNetConn{}, &scratch, p[:1]); n != 3 || err != nil || slots[0] != nil {
+		t.Fatalf("reuse = %d, %v, slot = %q", n, err, slots[0])
+	}
+}
