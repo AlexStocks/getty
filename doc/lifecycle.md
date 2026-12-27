@@ -47,6 +47,25 @@ attempt budget. Independent disconnects can still signal the same worker.
 A candidate already draining on peer EOF stays out of the pool and retains
 its pending deliveries.
 
+## Client pool capacity
+
+A map entry can outlive an active connection. This makes the map size an
+upper bound. If the map is smaller than the configured pool, a slot is
+available even if some entries are stale. At capacity, scan the sessions
+and prune inactive entries before deciding. Recheck under the insertion
+lock after dialing. Failed attempts also prune so an unsuccessful refill
+cannot leave stale entries indefinitely.
+
+For a successful fill of N live sessions, both the pre-dial and admission
+checks skip existing sessions while the map has space. The final check
+inspects N entries. No separate active counter needs updating on Reset,
+disconnect or FIN. Client.Close pins each live member before stopping it
+and skips detached generations retained during a partial fill.
+
+```sh
+go test ./transport -run '^$' -bench '^BenchmarkPoolFillChecks$' -benchmem -cpu=4
+```
+
 ## TCP half-close and TaskPool
 
 A peer may finish writing a request and keep reading its reply. Previously the
