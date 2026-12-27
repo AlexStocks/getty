@@ -67,14 +67,31 @@ func (s *session) addTask(pkg any) {
 	s.lock.RLock()
 	lifecycle := s.lifecycle
 	endPoint := s.endPoint
+	_, tcp := s.Connection.(*gettyTCPConn)
 	s.lock.RUnlock()
 
 	if endPoint != nil {
 		if pool := endPoint.GetTaskPool(); pool != nil {
-			if lifecycle == nil || lifecycle.Stopped() {
+			if lifecycle == nil {
 				return
 			}
-			pool.AddTaskAlways(func() { s.dispatch(lifecycle, pkg) })
+			if tcp {
+				if !lifecycle.QueueMessage() {
+					return
+				}
+				// A draining session may already have been pruned from the
+				// pool when Client.Close interrupts the reader's wait.
+				owner, _ := endPoint.(*client)
+				pool.AddTaskAlways(func() {
+					defer lifecycle.FinishMessage()
+					if owner != nil && owner.IsClosed() {
+						return
+					}
+					s.dispatch(lifecycle, pkg)
+				})
+			} else if !lifecycle.Stopped() {
+				pool.AddTaskAlways(func() { s.dispatch(lifecycle, pkg) })
+			}
 			return
 		}
 	}
@@ -144,6 +161,7 @@ func (s *session) handleTCPPackage() error {
 		netError net.Error
 		conn     *gettyTCPConn
 		exit     bool
+		eof      bool
 		bufLen   int
 		pkgLen   int
 		buf      []byte
@@ -177,6 +195,7 @@ func (s *session) handleTCPPackage() error {
 					break
 				}
 				if perrors.Cause(err) == io.EOF {
+					eof = true
 					log.Infof("%s, session.conn read EOF, client send over, session exit", s.sessionToken())
 					// A peer's graceful shutdown also needs a replacement connection.
 					// Client shutdown removes the reconnect attributes separately.
@@ -241,6 +260,16 @@ func (s *session) handleTCPPackage() error {
 			}
 		}
 		if exit {
+			if eof && err == nil {
+				s.lock.RLock()
+				limit := s.wait
+				var cancel <-chan struct{}
+				if c, ok := s.endPoint.(*client); ok {
+					cancel = c.done
+				}
+				s.lock.RUnlock()
+				s.lifecycle.Drain(limit, cancel)
+			}
 			break
 		}
 	}

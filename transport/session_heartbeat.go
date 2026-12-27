@@ -56,7 +56,7 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	// wheel's action queue is full. Report a closed lifecycle here, on the
 	// wheel goroutine, so the wheel removes the node itself within one period.
 	// The check inside run cannot do this: run executes off the timer wheel.
-	if ctx.lifecycle.Stopped() {
+	if !ctx.lifecycle.Accepting() {
 		return ErrSessionClosed
 	}
 	ss := ctx.session
@@ -98,7 +98,7 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 
 func (ctx *heartbeatContext) run() {
 	ss := ctx.session
-	if ctx.lifecycle.Stopped() {
+	if !ctx.lifecycle.Accepting() {
 		return
 	}
 	ss.lock.RLock()
@@ -119,7 +119,7 @@ func (ctx *heartbeatContext) run() {
 
 	// A WS ping can block behind a writer across the entire shutdown.
 	// Recheck the captured generation before admitting the cron callback.
-	if ctx.lifecycle.Stopped() {
+	if !ctx.lifecycle.Accepting() {
 		return
 	}
 	if ss.invokeEventCallback("OnCron", func() { listener.OnCron(ss) }) {

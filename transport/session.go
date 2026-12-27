@@ -435,7 +435,8 @@ func (s *session) SetCronPeriod(period int) {
 	s.period = time.Duration(period) * time.Millisecond
 }
 
-// SetWaitTime set maximum wait time when session got error or got exit signal
+// SetWaitTime bounds TCP message draining after peer EOF (default 3s)
+// and sets the existing socket linger duration.
 func (s *session) SetWaitTime(waitTime time.Duration) {
 	if waitTime < 1 {
 		panic("@wait < 1")
