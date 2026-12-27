@@ -47,14 +47,21 @@ func dialWSTestPair(t testing.TB, dialer websocket.Dialer) (server, client *webs
 	const timeout = 5 * time.Second
 	dialer.HandshakeTimeout = timeout
 	upgrader := websocket.Upgrader{EnableCompression: dialer.EnableCompression}
-	accepted := make(chan *websocket.Conn, 1)
+	accepted := make(chan *websocket.Conn)
+	done := make(chan struct{})
+	defer close(done)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
-			t.Errorf("upgrade test websocket: %v", err)
-			return
+			return // Dial reports a failed upgrade.
 		}
-		accepted <- conn
+		// HTTP no longer owns the socket after Upgrade. If dialing or
+		// handoff fails, the handler is responsible for closing it.
+		select {
+		case accepted <- conn:
+		case <-done:
+			_ = conn.Close()
+		}
 	}))
 	t.Cleanup(srv.Close)
 	client, resp, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
