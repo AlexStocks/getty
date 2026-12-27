@@ -34,7 +34,7 @@ import (
 )
 
 // newCompressedWSTestConnPair negotiates permessage-deflate on both endpoints.
-func newCompressedWSTestConnPair(t *testing.T) (server, client *websocket.Conn) {
+func newCompressedWSTestConnPair(t testing.TB) (server, client *websocket.Conn) {
 	t.Helper()
 	upgrader := websocket.Upgrader{EnableCompression: true}
 	serverCh := make(chan *websocket.Conn, 1)
@@ -255,4 +255,64 @@ func TestWSReceiveLimitConcurrentUpdate(t *testing.T) {
 	close(stop)
 	<-setterDone
 	<-writeDone
+}
+
+// Change the next read's limit synchronously, without racing the read loop.
+type wsChangingLimitListener struct{ recordingEventListener }
+
+func (l *wsChangingLimitListener) OnMessage(s Session, msg any) {
+	l.recordingEventListener.OnMessage(s, msg)
+	switch len(l.messages) {
+	case 1:
+		s.SetMaxMsgLen(64)
+	case 2:
+		s.SetMaxMsgLen(0)
+	case 3:
+		s.SetMaxMsgLen(8)
+	}
+}
+
+func TestWSReadLimitChangesBetweenMessages(t *testing.T) {
+	server, client := newCompressedWSTestConnPair(t)
+	client.EnableWriteCompression(false)
+	s := newWSSession(server, nil).(*session)
+	// Simulate the original wire limit left by startup, before OnOpen raised it.
+	server.SetReadLimit(8)
+	s.SetMaxMsgLen(32)
+	listener := &wsChangingLimitListener{}
+	s.SetEventListener(listener)
+	for _, n := range []int{32, 64, 128, 9} {
+		if err := client.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("x"), n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = client.Close()
+	timer := time.AfterFunc(3*time.Second, func() { _ = server.Close() })
+	defer timer.Stop()
+	err := s.handleWSPackage()
+	if len(listener.messages) != 3 || !errors.Is(err, websocket.ErrReadLimit) {
+		t.Fatalf("delivered %d messages, want three then ErrReadLimit, got %v", len(listener.messages), err)
+	}
+}
+
+func BenchmarkWSBoundedRead(b *testing.B) {
+	for _, limit := range []int32{0, 1024} {
+		b.Run(fmt.Sprint(limit), func(b *testing.B) {
+			server, client := newCompressedWSTestConnPair(b)
+			client.EnableWriteCompression(false)
+			conn := newGettyWSConn(server)
+			data := make([]byte, 32)
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := client.WriteMessage(websocket.BinaryMessage, data); err != nil {
+					b.Fatal(err)
+				}
+				if p, err := conn.recv(limit); err != nil || len(p) != len(data) {
+					b.Fatalf("got %d bytes: %v", len(p), err)
+				}
+			}
+		})
+	}
 }
