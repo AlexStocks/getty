@@ -131,3 +131,21 @@ func TestStoppedPingCannotStartCron(t *testing.T) {
 		t.Fatal("started OnCron after shutdown")
 	}
 }
+
+func TestWriteTimeoutPreservesConcurrentDefault(t *testing.T) {
+	for _, updated := range []time.Duration{3 * time.Second, 7 * time.Second} {
+		c := &timeoutTestNetConn{entered: make(chan *timeoutTestCall, 1)}
+		s := newTCPSession(c, nil).(*session)
+		s.SetWriter(timeoutTestWriter{})
+		c.owner = s.Connection.(*gettyTCPConn)
+		done := make(chan error, 1)
+		go func() { _, _, err := s.WritePkg("x", 3*time.Second); done <- err }()
+		call := <-c.entered
+		s.SetWriteTimeout(updated)
+		close(call.release)
+		waitForReset(t, done)
+		if call.observed != 3*time.Second || s.WriteTimeout() != updated {
+			t.Fatalf("temporary %v default %v want %v", call.observed, s.WriteTimeout(), updated)
+		}
+	}
+}
