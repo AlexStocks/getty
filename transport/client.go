@@ -411,6 +411,8 @@ func (c *client) sessionNum() int {
 	return num
 }
 
+func (c *client) poolFull() bool { return c.sessionNum() >= c.number }
+
 func (c *client) connect() bool {
 	var (
 		err error
@@ -610,14 +612,13 @@ func (c *client) reConnect() {
 	if maxReconnectAttempts == 0 {
 		maxReconnectAttempts = defaultMaxReconnectAttempts
 	}
-	connPoolSize := c.number
 	for reconnectAttempts < maxReconnectAttempts {
 		if c.IsClosed() {
 			log.Warnf("client{peer:%s} goroutine exit now.", c.addr)
 			return
 		}
 
-		if connPoolSize <= c.sessionNum() {
+		if c.poolFull() {
 			return
 		}
 		if !c.waitReconnect() {
@@ -628,7 +629,7 @@ func (c *client) reConnect() {
 			continue
 		}
 		reconnectAttempts++
-		if c.IsClosed() || connPoolSize <= c.sessionNum() || reconnectAttempts >= maxReconnectAttempts {
+		if c.IsClosed() || c.poolFull() || reconnectAttempts >= maxReconnectAttempts {
 			return
 		}
 
