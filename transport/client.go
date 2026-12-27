@@ -439,8 +439,15 @@ func (c *client) connect() bool {
 	// peer close must be throttled even if the session never reaches the pool.
 	c.lastConnect = time.Now()
 	c.Unlock()
-	err = callNewSession(newSession, ss)
-	if err == nil {
+	candidate := ss.(*session)
+	if !candidate.beginStartup() {
+		return false
+	}
+	defer candidate.grWG.Done()
+	if !c.IsClosed() {
+		candidate.invokeCallback(func() { err = callNewSession(newSession, ss) })
+	}
+	if err == nil && !c.IsClosed() && !candidate.lifecycle.Stopped() {
 		// NewSessionCallback is the documented place to ask for a bigger
 		// maxMsgLen, and gorilla's read limit can only change before the first
 		// read, so it has to be applied here and not while dialing - doing it
@@ -504,11 +511,10 @@ func (c *client) connect() bool {
 		c.Unlock()
 		return true
 	}
-	// don't distinguish between tcp connection and websocket connection. Because
-	// gorilla/websocket/conn.go:(Conn)Close also invoke net.Conn.Close()
-	if cerr := ss.Conn().Close(); cerr != nil {
-		log.Warnf("failed to close conn: %+v", cerr)
-	}
+	// The candidate has no read loop yet. Keep it registered until all
+	// callbacks and transport cleanup have been handed off to this generation.
+	candidate.Close()
+	candidate.gc()
 	return false
 }
 

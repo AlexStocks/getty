@@ -289,6 +289,14 @@ func (s *session) ResetAsync() <-chan error {
 	}
 	run := &sessionResetRun{results: []chan error{result}}
 	s.resetRun = run
+	// Close admission before returning to a reentrant callback. The worker
+	// still owns blocking cleanup and waits for that callback to return.
+	s.lock.RLock()
+	generation := s.lifecycle
+	s.lock.RUnlock()
+	if generation != nil {
+		generation.BeginClose()
+	}
 	go func() {
 		var resetErr error
 		defer func() {
@@ -368,9 +376,30 @@ func (s *session) invokeCallback(f func()) {
 	f()
 }
 
-// readPackage applies the reset callback contract to application decoders.
-func (s *session) readPackage(data []byte) (pkg any, n int, err error) {
-	s.invokeCallback(func() { pkg, n, err = s.reader.Read(s, data) })
+func (s *session) readerSnapshot() Reader {
+	s.lock.RLock()
+	reader := s.reader
+	s.lock.RUnlock()
+	return reader
+}
+
+func (s *session) listenerSnapshot() EventListener {
+	s.lock.RLock()
+	listener := s.listener
+	s.lock.RUnlock()
+	return listener
+}
+
+func (s *session) readPackage(data []byte) (any, int, error) {
+	return s.decode(s.readerSnapshot(), data)
+}
+
+// decode runs outside the configuration lock so a codec may replace itself.
+func (s *session) decode(reader Reader, data []byte) (pkg any, n int, err error) {
+	if reader == nil {
+		return nil, 0, perrors.New("session reader is nil")
+	}
+	s.invokeCallback(func() { pkg, n, err = reader.Read(s, data) })
 	return
 }
 
@@ -573,12 +602,12 @@ func (s *session) SetWaitTime(waitTime time.Duration) {
 // GetAttribute get attribute of key @session:key
 func (s *session) GetAttribute(key any) any {
 	s.lock.RLock()
+	defer s.lock.RUnlock()
 	if s.attrs == nil {
-		s.lock.RUnlock()
+
 		return nil
 	}
 	ret, flag := s.attrs.Get(key)
-	s.lock.RUnlock()
 
 	if !flag {
 		return nil
@@ -590,19 +619,21 @@ func (s *session) GetAttribute(key any) any {
 // SetAttribute set attribute of key @session:key
 func (s *session) SetAttribute(key any, value any) {
 	s.lock.Lock()
+	defer s.lock.Unlock()
 	if s.attrs != nil {
 		s.attrs.Set(key, value)
 	}
-	s.lock.Unlock()
+
 }
 
 // RemoveAttribute remove attribute of key @session:key
 func (s *session) RemoveAttribute(key any) {
 	s.lock.Lock()
+	defer s.lock.Unlock()
 	if s.attrs != nil {
 		s.attrs.Delete(key)
 	}
-	s.lock.Unlock()
+
 }
 
 func (s *session) sessionToken() string {
@@ -1045,7 +1076,7 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 // started, where nothing can recover a panic - so an application bug would
 // otherwise take the whole process down. handlePackage contains a panic from the
 // user's OnMessage the same way.
-func (s *session) callOnOpen() (err error) {
+func (s *session) callOnOpen(listener EventListener) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			const size = 64 << 10
@@ -1056,7 +1087,7 @@ func (s *session) callOnOpen() (err error) {
 	}()
 
 	invoke := func() error {
-		s.invokeCallback(func() { err = s.listener.OnOpen(s) })
+		s.invokeCallback(func() { err = listener.OnOpen(s) })
 		return err
 	}
 	if srv, ok := s.endPoint.(*server); ok && (srv.endPointType == TCP_SERVER || srv.endPointType == UDP_ENDPOINT) {
@@ -1148,16 +1179,19 @@ func (s *session) run() error {
 		}
 		return nil
 	}
-	if s.Connection == nil || s.listener == nil || s.writer == nil {
+	s.lock.RLock()
+	conn, listener, writer, name := s.Connection, s.listener, s.writer, s.name
+	s.lock.RUnlock()
+	if conn == nil || listener == nil || writer == nil {
 		errStr := fmt.Sprintf("session{name:%s, conn:%#v, listener:%#v, writer:%#v}",
-			s.name, s.Connection, s.listener, s.writer)
+			name, conn, listener, writer)
 		log.Error(errStr)
 		panic(errStr)
 	}
 
 	// call session opened
 	s.UpdateActive()
-	if err := s.callOnOpen(); err != nil {
+	if err := s.callOnOpen(listener); err != nil {
 		log.Errorf("[OnOpen] session %s, error: %#v", s.Stat(), err)
 		// An OnOpen error closes the session, but the socket close lives in
 		// gc(), which normally runs from the read goroutine's deferred
@@ -1255,12 +1289,12 @@ func (s *session) shutdown(err error) {
 	s.stop()
 	if err != nil {
 		log.Errorf("%s, [session.shutdown] error:%+v", s.sessionToken(), perrors.WithStack(err))
-		if s.listener != nil {
-			s.invokeEventCallback("OnError", func() { s.listener.OnError(s, err) })
+		if listener := s.listenerSnapshot(); listener != nil {
+			s.invokeEventCallback("OnError", func() { listener.OnError(s, err) })
 		}
 	}
-	if s.listener != nil {
-		s.invokeEventCallback("OnClose", func() { s.listener.OnClose(s) })
+	if listener := s.listenerSnapshot(); listener != nil {
+		s.invokeEventCallback("OnClose", func() { listener.OnClose(s) })
 	}
 }
 
@@ -1278,8 +1312,8 @@ func (s *session) handlePackage() {
 	}()
 
 	if _, ok := s.Connection.(*gettyTCPConn); ok {
-		if s.reader == nil {
-			errStr := fmt.Sprintf("session{name:%s, conn:%#v, reader:%#v}", s.name, s.Connection, s.reader)
+		if reader := s.readerSnapshot(); reader == nil {
+			errStr := fmt.Sprintf("session{name:%s, conn:%#v, reader:%#v}", s.name, s.Connection, reader)
 			log.Error(errStr)
 			panic(errStr)
 		}
@@ -1291,8 +1325,8 @@ func (s *session) handlePackage() {
 		// #130 item 6: without a reader the datagram loop panics on the first
 		// datagram with an obscure nil dereference. Fail with the same
 		// configuration error as the TCP branch, naming the real problem.
-		if s.reader == nil {
-			errStr := fmt.Sprintf("session{name:%s, conn:%#v, reader:%#v}", s.name, s.Connection, s.reader)
+		if reader := s.readerSnapshot(); reader == nil {
+			errStr := fmt.Sprintf("session{name:%s, conn:%#v, reader:%#v}", s.name, s.Connection, reader)
 			log.Error(errStr)
 			panic(errStr)
 		}
@@ -1367,6 +1401,11 @@ func (s *session) handleTCPPackage() error {
 				log.Warnf("%s, pktBuf.WriteNextEnd(%d) error:%+v", s.sessionToken(), bufLen, perrors.WithStack(werr))
 			}
 			for pktBuf.Len() > 0 {
+				// The read loop pins this generation. Close from the previous
+				// OnMessage stops decoding, but a peer EOF still delivers final data.
+				if s.lifecycle.Stopped() {
+					return nil
+				}
 				pkg, pkgLen, err = s.readPackage(pktBuf.Bytes())
 				// SetMaxMsgLen uses the same lock; use one snapshot for both checks.
 				s.lock.RLock()
@@ -1382,7 +1421,7 @@ func (s *session) handleTCPPackage() error {
 						err = perrors.Errorf("incomplete package length %d > session max message len %d", pktBuf.Len(), maxMsgLen)
 					}
 				}
-				if err == nil && pkg != nil && pkgLen <= 0 {
+				if err == nil && pkg != nil && (pkgLen <= 0 || pkgLen > pktBuf.Len()) {
 					err = perrors.Errorf("invalid package length %d returned by Reader", pkgLen)
 				}
 				// handle case 1
@@ -1525,8 +1564,8 @@ func (s *session) handleWSPackage() error {
 			return perrors.WithStack(err)
 		}
 		s.UpdateActive()
-		if s.reader != nil {
-			unmarshalPkg, length, err = s.readPackage(pkg)
+		if reader := s.readerSnapshot(); reader != nil {
+			unmarshalPkg, length, err = s.decode(reader, pkg)
 			if err == nil && maxMsgLen > 0 && length > int(maxMsgLen) {
 				err = perrors.Errorf("Message Too Long, length %d, session max message len %d", length, maxMsgLen)
 			}

@@ -45,13 +45,14 @@ func (l *readerLengthEventListener) OnError(_ Session, err error) {
 	l.errors = append(l.errors, err)
 }
 
-func TestTCPReaderRejectsNonPositivePackageLength(t *testing.T) {
+func TestTCPReaderRejectsInvalidPackageLength(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		length int
 	}{
 		{name: "zero", length: 0},
 		{name: "negative", length: -1},
+		{name: "larger than buffer", length: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			conn := &eofDataNetConn{data: []byte("x")}
