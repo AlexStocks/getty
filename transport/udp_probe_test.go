@@ -34,7 +34,7 @@ func configureProbeSession(s Session) error {
 // A probe must be recognizable even with a tiny application limit. An empty
 // datagram cannot be confused with another ping or a business message.
 func TestUDPProbeAcknowledgement(t *testing.T) {
-	for _, limit := range []int{1, 4096} {
+	for _, limit := range []int{1, 6, 4096} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			srv := newServer(UDP_ENDPOINT, WithLocalAddress("127.0.0.1:0"))
 			defer srv.Close()
@@ -54,11 +54,22 @@ func TestUDPProbeAcknowledgement(t *testing.T) {
 			if err := c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
+			// A previous write may have left a deadline in the past.
+			if err := srv.PacketConn().SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := c.Write(connectPingPackage); err != nil {
 				t.Fatal(err)
 			}
 			if n, err := c.Read(make([]byte, 64)); err != nil || n != 0 {
 				t.Fatalf("ack length=%d error=%v", n, err)
+			}
+			// With a limit of six the old buffer held exactly the ping prefix.
+			// An oversized lookalike must not generate a second acknowledgement.
+			if limit == 6 {
+				if _, err := c.Write([]byte("connect-ping!")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, err := c.Write([]byte("x")); err != nil {
 				t.Fatal(err)
@@ -70,6 +81,14 @@ func TestUDPProbeAcknowledgement(t *testing.T) {
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("missing business datagram")
+			}
+			if limit == 6 {
+				if _, err := srv.PacketConn().WriteTo([]byte("y"), c.LocalAddr()); err != nil {
+					t.Fatal(err)
+				}
+				if n, err := c.Read(make([]byte, 64)); err != nil || n != 1 {
+					t.Fatalf("unexpected probe reply: length=%d err=%v", n, err)
+				}
 			}
 		})
 	}

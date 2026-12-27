@@ -671,10 +671,10 @@ func (c *client) stop() {
 		sessions := c.ssMap
 		c.ssMap = nil
 		c.Unlock()
-
 		if probe != nil {
 			_ = probe.Close()
 		}
+
 		for s := range sessions {
 			s.RemoveAttribute(sessionClientKey)
 			s.RemoveAttribute(ignoreReconnectKey)
