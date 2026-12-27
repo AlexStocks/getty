@@ -143,16 +143,20 @@ func BenchmarkEchoCompression(b *testing.B) {
 				e := newBenchEcho(b, "tcp", lengthPrefixedCodec{}, tc.compress, 1)
 				ss := e.sessions[0]
 				payload := benchPayload(size)
+				latency := newLatencyRecorder(b.N)
 				b.SetBytes(int64(size))
 				b.ReportAllocs()
 				b.StartTimer()
 
 				for i := 0; i < b.N; i++ {
+					start := time.Now()
 					if _, _, err := ss.WritePkg(payload, 0); err != nil {
 						b.Fatal(err)
 					}
 					e.waitReply(b)
+					latency.record(time.Since(start))
 				}
+				latency.report(b)
 			})
 		}
 	}

@@ -467,12 +467,8 @@ func (c *client) connect() bool {
 		candidate.invokeCallback(func() { err = callNewSession(newSession, ss) })
 	}
 	if err == nil && !c.IsClosed() && !candidate.lifecycle.Stopped() {
-		// NewSessionCallback is the documented place to ask for a bigger
-		// maxMsgLen, and gorilla's read limit can only change before the first
-		// read, so it has to be applied here and not while dialing - doing it
-		// there left a websocket client stuck with the 4KB default no matter
-		// what the callback asked for. The server already applies it after its
-		// own newSession call.
+		// Install the initial limit before OnOpen. The read loop refreshes it
+		// from the session snapshot before every message.
 		applyWSReadLimit(ss)
 		// Set the reconnect attributes before run(): session.stop() decides
 		// whether to reconnect from these attributes, so a connection that

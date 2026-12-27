@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,10 +131,10 @@ type gettyConn struct {
 	// flate codec that frames the stream into deflate blocks. Such a stream is
 	// stateful and must not be treated like a raw connection.
 	codecEnabled  bool
-	readBytes     uatomic.Uint32   // read bytes
-	writeBytes    uatomic.Uint32   // bytes written per underlying send (includes completed chunks on partial WriteBytes failure)
-	readPkgNum    uatomic.Uint32   // recv pkg number
-	writePkgNum   uatomic.Uint32   // completed logical packages sent (not incremented if a chunked WriteBytes fails mid-way)
+	readBytes     atomic.Uint64    // read bytes
+	writeBytes    atomic.Uint64    // bytes written per underlying send (includes completed chunks on partial WriteBytes failure)
+	readPkgNum    atomic.Uint64    // recv pkg number
+	writePkgNum   atomic.Uint64    // completed logical packages sent (not incremented if a chunked WriteBytes fails mid-way)
 	active        uatomic.Int64    // last active, in milliseconds
 	rTimeout      uatomic.Duration // network current limiting
 	wTimeout      uatomic.Duration
@@ -516,9 +517,9 @@ type codecPollingReader struct {
 	buf  []byte
 	next int
 	end  int
-	// progress is true once bytes were delivered to the decoder after the last
-	// decode boundary (see boundary), i.e. the decoder may be holding part of
-	// a codec block.
+	// At refill, progress says whether the decoder received bytes after
+	// the last decode boundary. Buffered byte reads defer this update
+	// until the last byte, just before another fill becomes possible.
 	progress bool
 	// lastDelivery is when the decoder last received bytes.
 	lastDelivery time.Time
@@ -573,7 +574,12 @@ func (r *codecPollingReader) ReadByte() (byte, error) {
 	}
 	b := r.buf[r.next]
 	r.next++
-	r.markDelivery()
+	// Only fill consults the stall clock, and it cannot run until the
+	// buffer is empty. Timestamp the final byte, even if a decode
+	// boundary fell inside this buffer and reset progress.
+	if r.next == r.end {
+		r.markDelivery()
+	}
 	return b, nil
 }
 
@@ -827,7 +833,7 @@ func (t *gettyTCPConn) recv(p []byte) (int, error) {
 		// silence from here on is idleness rather than a mid-block stall.
 		poller.boundary()
 	}
-	t.readBytes.Add(uint32(length))
+	t.readBytes.Add(uint64(length))
 	return length, t.codecReadError(err)
 }
 
@@ -890,9 +896,9 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 		if !pkg.single {
 			size, packets = n, len(pkg.other.([][]byte))
 		}
-		t.writeBytes.Add(uint32(size))
+		t.writeBytes.Add(uint64(size))
 		if countPkg {
-			t.writePkgNum.Add(uint32(packets))
+			t.writePkgNum.Add(uint64(packets))
 		}
 	}
 	if log.IsDebugEnabled() {
@@ -1085,7 +1091,7 @@ func (u *gettyUDPConn) recv(p []byte) (int, *net.UDPAddr, error) {
 		log.Debugf("ReadFromUDP(p:%d) = {length:%d, peerAddr:%s, error:%v}", len(p), length, addr, err)
 	}
 	if err == nil {
-		u.readBytes.Add(uint32(length))
+		u.readBytes.Add(uint64(length))
 	}
 
 	return length, addr, perrors.WithStack(err)
@@ -1119,7 +1125,7 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 		return 0, perrors.WithStack(err)
 	}
 	if length, _, err = u.conn.WriteMsgUDP(buf, nil, peerAddr); err == nil {
-		u.writeBytes.Add((uint32)(len(buf)))
+		u.writeBytes.Add(uint64(len(buf)))
 		u.writePkgNum.Add(1)
 	}
 	if log.IsDebugEnabled() {
@@ -1158,6 +1164,7 @@ type gettyWSConn struct {
 	gettyConn
 	writeLock sync.Mutex
 	readLock  sync.Mutex
+	limited   io.LimitedReader // only used under readLock
 	// streamStarted is set by the first read/write and freezes the compression
 	// configuration, mirroring the gettyTCPConn contract: gorilla's
 	// EnableWriteCompression/SetCompressionLevel are plain field writes that
@@ -1257,7 +1264,7 @@ func (w *gettyWSConn) recv(maxMsgLen int32) ([]byte, error) {
 	// gorilla/websocket/conn.go:NextReader will always fail when got a timeout error.
 	_, b, e := w.threadSafeReadMessage(maxMsgLen) // the first return value is message type.
 	if e == nil {
-		w.readBytes.Add((uint32)(len(b)))
+		w.readBytes.Add(uint64(len(b)))
 	} else {
 		if websocket.IsUnexpectedCloseError(e, websocket.CloseGoingAway) {
 			log.Warnf("websocket unexpected CloseConn error: %v", e)
@@ -1306,7 +1313,7 @@ func (w *gettyWSConn) sendBytes(p []byte) (int, error) {
 	if err := w.threadSafeWriteMessage(websocket.BinaryMessage, p); err != nil {
 		return 0, perrors.WithStack(err)
 	}
-	w.writeBytes.Add((uint32)(len(p)))
+	w.writeBytes.Add(uint64(len(p)))
 	w.writePkgNum.Add(1)
 	return len(p), nil
 }
@@ -1371,6 +1378,9 @@ func (w *gettyWSConn) threadSafeReadMessage(maxMsgLen int32) (int, []byte, error
 	w.readLock.Lock()
 	defer w.readLock.Unlock()
 	w.streamStarted.Store(true)
+	// The session takes one limit snapshot per message. Apply it here,
+	// including zero to clear an earlier limit, before reading any frame.
+	w.conn.SetReadLimit(int64(maxMsgLen))
 	messageType, reader, err := w.conn.NextReader()
 	if err != nil {
 		return messageType, nil, err
@@ -1378,9 +1388,11 @@ func (w *gettyWSConn) threadSafeReadMessage(maxMsgLen int32) (int, []byte, error
 	if maxMsgLen > 0 {
 		// One extra byte distinguishes a message at the limit from an oversized
 		// one without reading or allocating the rest of the decompressed data.
-		reader = io.LimitReader(reader, int64(maxMsgLen)+1)
+		w.limited = io.LimitedReader{R: reader, N: int64(maxMsgLen) + 1}
+		reader = &w.limited
 	}
 	readBytes, err := io.ReadAll(reader)
+	w.limited.R = nil // release the message reader on success and error
 	if err != nil {
 		return messageType, nil, err
 	}
