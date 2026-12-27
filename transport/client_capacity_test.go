@@ -108,3 +108,17 @@ func TestUnderfilledPoolCloseSkipsDetachedSession(t *testing.T) {
 		t.Fatal("client left active session open")
 	}
 }
+
+// ResetAsync closes admission before its worker reaches stop.
+func TestPoolCloseJoinsClosingGeneration(t *testing.T) {
+	c := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"), WithConnectionNumber(3))
+	s := poolCandidate(c)
+	if !c.registerCandidate(s) {
+		t.Fatal("missed free slot")
+	}
+	s.lifecycle.BeginClose()
+	c.Close()
+	if !s.IsClosed() {
+		t.Fatal("client returned before closing member's done channel")
+	}
+}
