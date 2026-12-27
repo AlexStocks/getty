@@ -669,7 +669,7 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 	chunkedTCP := tcpConn != nil && leftPackageSize > maxPacketLen
 	sendChunk := func(chunk []byte) (int, error) {
 		if tcpConn != nil {
-			return tcpConn.send(tcpWrite{data: chunk}, !chunkedTCP)
+			return tcpConn.send(tcpWrite{data: chunk, single: true}, !chunkedTCP)
 		}
 		return conn.Send(chunk)
 	}

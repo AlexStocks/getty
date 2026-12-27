@@ -855,27 +855,21 @@ func writeRawBatch(w io.Writer, scratch *[][]byte, batch [][]byte) (int64, error
 	return n, err
 }
 
-// tcpWrite keeps byte slices typed through the shared write path. A nil
-// batch is still a batch, distinct from a single zero-length write.
+// tcpWrite carries a typed single payload or the original dynamic package.
+// Keep batches and invalid inputs on the public Send path so validation
+// still follows stream setup and deadline handling.
 type tcpWrite struct {
-	data    []byte
-	batch   [][]byte
-	isBatch bool
+	data   []byte
+	single bool
+	other  any
 }
 
 // Send writes a single payload or a batch to the TCP connection.
 func (t *gettyTCPConn) Send(pkg any) (int, error) {
-	switch p := pkg.(type) {
-	case []byte:
-		return t.send(tcpWrite{data: p}, true)
-	case [][]byte:
-		return t.send(tcpWrite{batch: p, isBatch: true}, true)
-	default:
-		if t.codecBroken.Load() {
-			return 0, perrors.WithStack(ErrCodecStreamBroken)
-		}
-		return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg)
+	if p, ok := pkg.([]byte); ok {
+		return t.send(tcpWrite{data: p, single: true}, true)
 	}
+	return t.send(tcpWrite{other: pkg}, true)
 }
 
 func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
@@ -886,12 +880,15 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 	writer, codecEnabled := t.beginSend()
 	n, attempted, err := t.writePackage(pkg, writer, codecEnabled)
 	if !attempted {
+		if err == nil {
+			return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg.other)
+		}
 		return 0, perrors.WithStack(err)
 	}
 	if err == nil {
 		size, packets := len(pkg.data), 1
-		if pkg.isBatch {
-			size, packets = n, len(pkg.batch)
+		if !pkg.single {
+			size, packets = n, len(pkg.other.([][]byte))
 		}
 		t.writeBytes.Add(uint32(size))
 		if countPkg {
@@ -912,7 +909,7 @@ func supportsTCPVectorWrite(conn net.Conn) bool {
 
 // writePackage keeps the deadline and the entire write in the same critical
 // section on raw fallback connections. attempted distinguishes a write result
-// from a deadline failure.
+// from a deadline failure or an unsupported package type.
 func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled bool) (n int, attempted bool, err error) {
 	if !codecEnabled {
 		// Where net serializes Write and vector writes, direct TCP already
@@ -931,8 +928,11 @@ func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled
 		}
 	}
 
-	if pkg.isBatch {
-		p := pkg.batch
+	if pkg.single {
+		n, err := writer.Write(pkg.data)
+		return n, true, err
+	}
+	if p, ok := pkg.other.([][]byte); ok {
 		if !codecEnabled {
 			// net.Buffers consumes slice headers. Give it a pooled copy so the
 			// caller can reuse the batch without copying the payloads.
@@ -956,8 +956,7 @@ func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled
 		}
 		return total, true, nil
 	}
-	n, err = writer.Write(pkg.data)
-	return n, true, err
+	return 0, false, nil
 }
 
 // close tcp connection
