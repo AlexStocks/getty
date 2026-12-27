@@ -1,0 +1,67 @@
+# Session lifecycle contract
+
+Tracking [#245](https://github.com/AlexStocks/getty/issues/245). Each binding owns
+a fresh `internal/lifecycle.Lifecycle`. A worker captures that object before it
+is scheduled and releases the same object. No generation is reopened.
+
+| Transition | Owner and guarantee |
+| --- | --- |
+| Initializing → Opening | Startup registers with `grWG` before calling application configuration. Client admission and Client.Close share the pool lock. No pool lock spans OnOpen. |
+| Opening → Active | Only a successful OnOpen on a live endpoint can activate. A successful OnOpen followed by rejection still gets one OnClose on a tracked goroutine. |
+| Initializing / Opening / Active → Closing | Close or a reset request stops ordinary admissions. The first stop also owns timer removal, close hooks and reconnect scheduling. Other callers join the same `sync.Once`. |
+| Closing → Closed | The startup failure path or the read loop owns terminal events and connection detach. OnOpen errors skip OnClose. Registered close hooks are independent of OnClose. |
+| Closed → Resetting | Reset waits for startup and the read loop, registers any remaining transport cleanup, seals registration, then waits for the old generation. |
+| Reset completion | Replace fields under packet, callback-list and session locks, in that order. The replacement is Detached. Public IsClosed still returns false after Reset. Only Active sessions can occupy a client pool slot. |
+
+## Synchronization
+
+- An atomic state load is a snapshot. A task that outlives its caller uses
+  TryAcquire under the transition mutex and defers Release. That mutex never
+  encloses user code, a wait or I/O. Writes from startup hooks remain supported.
+- Read loops already own a registration. Before decoding buffered data they
+  check for stop. A final read containing bytes and EOF still delivers complete
+  frames. Reader replacement publishes one immutable interface snapshot.
+- A packet waiting for the write lock must check the generation again before
+  writing. Packet locking also fences reuse. A message callback admitted before
+  close can overlap OnClose. Never wait for reset from a session callback.
+- The timer worker checks stop after a potentially blocking ping. Timer callbacks
+  and pool workers cannot acquire a replacement generation by following Session.
+- Close admission and cleanup completion are separate. No cleanup producer may
+  remain when Reset seals the generation. The lock order for detach is session
+  then lifecycle. There is no lifecycle-to-session acquisition.
+
+TaskPool admission still occurs when the worker starts. Bounded delivery on TCP
+half-close ([#231](https://github.com/AlexStocks/getty/issues/231)) needs an
+explicit queue completion or cancellation contract. There is no drain wait here.
+
+## Measuring changes
+
+Run the same benchmark source on each revision. The initial harness in
+`fc6ac02` runs on upstream `4a5dc7d` before extraction. The lifecycle method
+called by EmptyStop changed from wait to Wait during extraction.
+
+```sh
+go test ./transport -run '^$' -bench 'BenchmarkContract|BenchmarkReaderReplacement' -benchmem -benchtime=120ms -count=6 -cpu=4
+go test ./transport/internal/lifecycle -run '^$' -bench . -benchmem -cpu=1,4,8
+go test -race ./transport/... ./util
+```
+
+Apple M1, darwin/arm64, Go 1.26.0. Six alternating runs, medians. These are
+microbenchmarks. EmptyStop includes session allocation and callback completion.
+Reader includes a test codec converting a byte slice to a string.
+
+| Change | ns/op before → after | allocs/op before → after |
+| --- | ---: | ---: |
+| Atomic stop query, busy tick | 62.3 → 31.1 | 1 → 1 |
+| Skip busy tick without closure | 32.0 → 29.6 | 1 → 0 |
+| Direct synchronous dispatch | 94.2 → 61.8 | 1 → 0 |
+| Join existing reconnect loop | 29.0 → 14.3 | 1 → 0 |
+| Skip empty close hook worker | 1526.5 → 616.2 | 17 → 15 |
+| Panic-safe attribute access | 95.4 → 92.0 | 0 → 0 |
+| Reader snapshot, unsafe access → read lock | 34.0 → 43.9 | 2 → 2 |
+| Reader snapshot, read lock → atomic publication (separate paired run) | 49.1 → 41.3 | 2 → 2 |
+| Replace a non-nil Reader, lock → atomic publication | 21.9 → 33.3 | 0 → 1 |
+
+The setter spends 16 B per non-nil replacement to avoid taking a read lock per
+frame. Absolute timings vary across runs. Compare paired samples and include
+end-to-end traffic before drawing throughput or tail-latency conclusions.
