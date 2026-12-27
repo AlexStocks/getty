@@ -338,19 +338,24 @@ func (s *session) handleUDPPackage() error {
 			continue
 		}
 
+		// The extra byte in the read buffer detects oversize even if the OS
+		// truncated the datagram. Use the same limit that sized this read.
+		if maxMsgLen > 0 && bufLen > int(maxMsgLen) {
+			log.Warnf("%s, [session.handleUDPPackage] Message Too Long, bufLen %d, session max message len %d", s.sessionToken(), bufLen, maxMsgLen)
+			continue
+		}
+
 		pkg, pkgLen, err = s.readPackage(buf[:bufLen])
 		if log.IsDebugEnabled() {
 			log.Debugf("s.reader.Read() = pkg:%#v, pkgLen:%d, err:%+v", pkg, pkgLen, perrors.WithStack(err))
-		}
-		if err == nil && maxMsgLen > 0 && bufLen > int(maxMsgLen) {
-			err = perrors.Errorf("Message Too Long, bufLen %d, session max message len %d", bufLen, maxMsgLen)
 		}
 		if err != nil {
 			log.Warnf("%s, [session.handleUDPPackage] = len:%d, error:%+v",
 				s.sessionToken(), pkgLen, perrors.WithStack(err))
 			continue
 		}
-		if pkgLen == 0 {
+		// An incomplete frame cannot borrow bytes from the next datagram.
+		if pkg == nil || pkgLen <= 0 {
 			log.Errorf("s.reader.Read() = pkg:%#v, pkgLen:%d, err:%+v", pkg, pkgLen, perrors.WithStack(err))
 			continue
 		}

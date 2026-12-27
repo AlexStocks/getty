@@ -160,7 +160,7 @@ func TestHandleUDPPackageUsesConfiguredReadBuffer(t *testing.T) {
 		}
 	}()
 
-	dataLengths := make(chan int, 1)
+	dataLengths := make(chan int, 2)
 	ss := newUDPSession(listener, newServer(UDP_ENDPOINT)).(*session)
 	ss.SetMaxMsgLen(1)
 	ss.SetReader(recordingErrorReader{dataLengths: dataLengths})
@@ -197,10 +197,14 @@ func TestHandleUDPPackageUsesConfiguredReadBuffer(t *testing.T) {
 	if _, err := sender.Write([]byte{1, 2, 3}); err != nil {
 		t.Fatal(err)
 	}
+	// The overflow byte is a sentinel and must never reach Reader.
+	if _, err := sender.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case got := <-dataLengths:
-		if got != want {
-			t.Fatalf("Reader data length = %d, want udpReadBufferSize(1) = %d", got, want)
+		if got != 1 {
+			t.Fatalf("Reader saw %d bytes before the one-byte marker", got)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Reader did not receive the UDP datagram")
