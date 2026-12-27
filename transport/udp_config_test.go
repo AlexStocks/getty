@@ -23,7 +23,7 @@ import (
 	"testing"
 )
 
-// Two writers to the same configuration field must be safe even before I/O.
+// Cover Send racing with session publication and two setters racing before I/O.
 func TestUDPConcurrentConfig(t *testing.T) {
 	for _, tc := range []string{"SetSession", "SetCompressType"} {
 		t.Run(tc, func(t *testing.T) {
