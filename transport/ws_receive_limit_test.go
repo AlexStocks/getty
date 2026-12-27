@@ -316,3 +316,22 @@ func BenchmarkWSBoundedRead(b *testing.B) {
 		})
 	}
 }
+
+// A complete header lets NextReader succeed. The truncated payload makes
+// ReadAll fail while the bounded reader owns a reference to the frame.
+func TestWSBoundedReadReleasesTruncatedFrame(t *testing.T) {
+	server, client := newCompressedWSTestConnPair(t)
+	conn := newGettyWSConn(client)
+	if _, err := server.UnderlyingConn().Write([]byte{0x82, 2, 1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = server.Close()
+	timer := time.AfterFunc(3*time.Second, func() { _ = client.Close() })
+	defer timer.Stop()
+	if _, err := conn.recv(32); err == nil {
+		t.Fatal("accepted truncated frame")
+	}
+	if conn.limited.R != nil {
+		t.Fatal("retained frame after read failure")
+	}
+}
