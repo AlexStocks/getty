@@ -103,10 +103,9 @@ func (s *session) beginStartup() bool {
 // run opens the session and starts its heartbeat and read loop. Startup itself
 // is tracked so reset requests from OnOpen wait for initialization to unwind.
 //
-// run returns an error only when the heartbeat timer could not be installed.
-// The session is then already closed, and its OnError and OnClose follow on the
-// session's own goroutine. Other startup failures, such as an OnOpen error,
-// are handled here and return nil.
+// A configuration error rejects the session before OnOpen. A heartbeat
+// startup error after OnOpen schedules OnError and OnClose. Both return
+// errors to the endpoint. An OnOpen rejection is handled here and returns nil.
 func (s *session) run() error {
 	if !s.beginStartup() {
 		return nil
@@ -123,10 +122,13 @@ func (s *session) run() error {
 	conn, listener, writer, name := s.Connection, s.listener, s.writer, s.name
 	s.lock.RUnlock()
 	if conn == nil || listener == nil || writer == nil {
-		errStr := fmt.Sprintf("session{name:%s, conn:%#v, listener:%#v, writer:%#v}",
-			name, conn, listener, writer)
-		log.Error(errStr)
-		panic(errStr)
+		// This may run on a library goroutine. Reject only this session,
+		// without formatting user objects or starting a read loop.
+		err := fmt.Errorf("session %q: incomplete configuration (connection=%t, listener=%t, writer=%t)", name, conn != nil, listener != nil, writer != nil)
+		log.Error(err)
+		s.Close()
+		s.gc()
+		return err
 	}
 
 	// call session opened
