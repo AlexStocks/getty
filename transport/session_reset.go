@@ -154,5 +154,6 @@ func (s *session) reset() {
 	s.wait = pendingDuration
 	s.attrs = gxcontext.NewValuesContext(context.Background())
 	s.grNum.Store(0)
+	s.pendingAdmission = false
 	s.closeCallback = callbacks{}
 }

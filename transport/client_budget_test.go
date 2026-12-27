@@ -140,3 +140,25 @@ func BenchmarkRejectedOpen(b *testing.B) {
 	}
 	b.ReportMetric(float64(extra)/float64(b.N), "requeues/op")
 }
+
+func TestPendingAdmissionPreservesFIN(t *testing.T) {
+	pool, release := blockedDrainPool(t)
+	c := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"), WithConnectionNumber(1), WithClientTaskPool(pool))
+	defer c.Close()
+	s := newTCPSession(&eofDataNetConn{data: []byte("firstfinal")}, c).(*session)
+	s.pendingAdmission = true
+	s.SetAttribute(sessionClientKey, c)
+	s.SetAttribute(ignoreReconnectKey, false)
+	l := &drainListener{events: make(chan string, 3)}
+	startDrainReader(t, s, l)
+	if c.registerCandidate(s) {
+		t.Fatal("admitted draining session")
+	}
+	release()
+	l.expect(t, "first")
+	l.expect(t, "final")
+	l.expect(t, "close")
+	if err := <-s.ResetAsync(); err != nil {
+		t.Fatal(err)
+	}
+}

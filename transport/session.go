@@ -170,12 +170,13 @@ type session struct {
 	attrs *gxcontext.ValuesContext
 
 	// goroutines sync
-	grNum      uatomic.Int32
-	grWG       sync.WaitGroup
-	lock       sync.RWMutex
-	packetLock sync.RWMutex
-	resetLock  sync.Mutex
-	resetRun   *sessionResetRun
+	grNum            uatomic.Int32
+	pendingAdmission bool // under lock, until the client pool owns reconnection
+	grWG             sync.WaitGroup
+	lock             sync.RWMutex
+	packetLock       sync.RWMutex
+	resetLock        sync.Mutex
+	resetRun         *sessionResetRun
 
 	// callbacks
 	closeCallback      callbacks

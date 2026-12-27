@@ -64,9 +64,12 @@ func (s *session) stop() {
 	once, generation := s.once, s.lifecycle
 	s.lock.RUnlock()
 	once.Do(func() {
+		s.lock.RLock()
+		pending := s.pendingAdmission
 		if generation != nil {
 			generation.BeginClose()
 		}
+		s.lock.RUnlock()
 		// let read/Write timeout asap
 		now := time.Now()
 		if conn := s.Conn(); conn != nil {
@@ -106,6 +109,11 @@ func (s *session) stop() {
 				s.invokeCallback(closeCallbacks.Invoke)
 			}(s.sessionToken(), closeCallbacks, generation)
 
+		}
+		// A rejected candidate already consumes one attempt in reConnect.
+		// Requeueing here would give that same failure a fresh budget.
+		if pending {
+			return
 		}
 		clt, cltFound := s.GetAttribute(sessionClientKey).(*client)
 		ignoreReconnect, flagFound := s.GetAttribute(ignoreReconnectKey).(bool)
