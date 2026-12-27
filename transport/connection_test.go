@@ -899,7 +899,7 @@ func TestCodecSendSlowPeerBeyondWriteTimeoutSurvives(t *testing.T) {
 // raw connection a read timeout is still a benign, retryable net.Error - it is
 // the poll that lets session.handleTCPPackage notice a closed session.
 func TestRawConnRecvTimeoutStaysRetryable(t *testing.T) {
-	client, _ := newTCPConnPair(t)
+	client, server := newTCPConnPair(t)
 	client.SetReadTimeout(50 * time.Millisecond)
 
 	_, err := client.recv(make([]byte, 64))
@@ -916,6 +916,15 @@ func TestRawConnRecvTimeoutStaysRetryable(t *testing.T) {
 	if client.codecBroken.Load() {
 		t.Fatal("raw conn was latched as broken")
 	}
+	client.SetReadTimeout(time.Second)
+	if _, err := server.Send([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var next [1]byte
+	if n, err := client.recv(next[:]); err != nil || n != 1 || next[0] != 'x' {
+		t.Fatalf("read after idle poll: n=%d byte=%q err=%v", n, next[0], err)
+	}
+
 }
 
 // TestCodecRecvPeerCloseKeepsErrorIdentity pins the deliberate scope of the
