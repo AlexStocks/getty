@@ -31,7 +31,7 @@ func TestUDPConcurrentConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer ln.Close()
+			defer func() { _ = ln.Close() }()
 			srv := newServer(UDP_ENDPOINT)
 			defer srv.Close()
 			s := newUDPSession(ln, srv)
