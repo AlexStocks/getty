@@ -64,28 +64,12 @@ func BenchmarkContract(b *testing.B) {
 			s.RemoveAttribute("key")
 		}
 	})
-	b.Run("SmallBatch", func(b *testing.B) {
-		c := s.Connection.(*gettyTCPConn)
-		var batch any = [][]byte{{1}, {2}}
-		for b.Loop() {
-			if _, _, err := c.writePackage(batch, c.conn, false); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("MixedBatch", func(b *testing.B) {
-		c := s.Connection.(*gettyTCPConn)
-		var small any = [][]byte{{1}, {2}}
-		var large any = make([][]byte, 4096)
-		for b.Loop() {
-			if _, _, err := c.writePackage(large, c.conn, false); err != nil {
-				b.Fatal(err)
-			}
-			for range 64 {
-				if _, _, err := c.writePackage(small, c.conn, false); err != nil {
-					b.Fatal(err)
-				}
-			}
-		}
-	})
+}
+
+func BenchmarkReaderReplacement(b *testing.B) {
+	s := newTCPSession(&eofDataNetConn{}, nil).(*session)
+	var r Reader = wholeFrameReader{}
+	for b.Loop() {
+		s.SetReader(r)
+	}
 }

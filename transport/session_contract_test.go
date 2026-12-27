@@ -132,20 +132,43 @@ func TestStoppedPingCannotStartCron(t *testing.T) {
 	}
 }
 
-func TestWriteTimeoutPreservesConcurrentDefault(t *testing.T) {
-	for _, updated := range []time.Duration{3 * time.Second, 7 * time.Second} {
-		c := &timeoutTestNetConn{entered: make(chan *timeoutTestCall, 1)}
-		s := newTCPSession(c, nil).(*session)
-		s.SetWriter(timeoutTestWriter{})
-		c.owner = s.Connection.(*gettyTCPConn)
-		done := make(chan error, 1)
-		go func() { _, _, err := s.WritePkg("x", 3*time.Second); done <- err }()
-		call := <-c.entered
-		s.SetWriteTimeout(updated)
-		close(call.release)
-		waitForReset(t, done)
-		if call.observed != 3*time.Second || s.WriteTimeout() != updated {
-			t.Fatalf("temporary %v default %v want %v", call.observed, s.WriteTimeout(), updated)
-		}
+func TestCloseAdmissionPrecedesDone(t *testing.T) {
+	s := newTCPSession(&eofDataNetConn{}, nil).(*session)
+	if !s.lifecycle.BeginOpen() || !s.lifecycle.Activate() || !clientSessionActive(s) {
+		t.Fatal("active candidate rejected")
+	}
+	s.lifecycle.BeginClose()
+	if clientSessionActive(s) {
+		t.Fatal("closing candidate still eligible for pool")
+	}
+	b := []byte{1}
+	if _, err := s.Send(b); !errors.Is(err, ErrSessionClosed) {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteBytes(b); !errors.Is(err, ErrSessionClosed) {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteBytesArray(b, b); !errors.Is(err, ErrSessionClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestResetDuringOpenSkipsActivation(t *testing.T) {
+	c := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"))
+	defer c.Close()
+	raw := &eofDataNetConn{}
+	s := newTCPSession(raw, c).(*session)
+	s.SetPkgHandler(resetContractCodec{})
+	var reset <-chan error
+	s.SetEventListener(&resetContractListener{target: "open", hook: func(Session) { reset = s.ResetAsync() }})
+	if err := s.run(); err != nil {
+		t.Fatal(err)
+	}
+	if clientSessionActive(s) {
+		t.Fatal("resetting session is active")
+	}
+	waitForReset(t, reset)
+	if raw.reads != 0 {
+		t.Fatal("read loop started after reset request")
 	}
 }

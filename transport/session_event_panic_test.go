@@ -277,7 +277,7 @@ func TestEventCallbackPanicChild(t *testing.T) {
 		}
 	}
 	waitForEventPanicReset(t, ss)
-	if ss.listener != nil || ss.reader != nil || ss.writer != nil {
+	if ss.listener != nil || ss.readerSnapshot() != nil || ss.writer != nil {
 		t.Fatal("reset did not clear callback resources")
 	}
 

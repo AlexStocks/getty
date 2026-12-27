@@ -40,6 +40,7 @@ import (
 )
 
 import (
+	lc "github.com/AlexStocks/getty/transport/internal/lifecycle"
 	log "github.com/AlexStocks/getty/util"
 )
 
@@ -392,7 +393,7 @@ func clientSessionActive(ss Session) bool {
 	s := ss.(*session)
 	s.lock.RLock()
 	defer s.lock.RUnlock()
-	return s.Connection != nil && !s.closedLocked()
+	return s.Connection != nil && s.lifecycle.State() == lc.Active
 }
 
 func (c *client) sessionNum() int {
@@ -408,18 +409,6 @@ func (c *client) sessionNum() int {
 	c.Unlock()
 
 	return num
-}
-
-// applyWSReadLimit raises gorilla's read limit from the session's maxMsgLen. It
-// is a no-op for non-websocket connections.
-func applyWSReadLimit(ss Session) {
-	ws, ok := ss.(*session).Connection.(*gettyWSConn)
-	if !ok {
-		return
-	}
-	if maxMsgLen := ss.(*session).maxMsgLen; maxMsgLen > 0 {
-		ws.conn.SetReadLimit(int64(maxMsgLen))
-	}
 }
 
 func (c *client) connect() bool {

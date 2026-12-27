@@ -141,7 +141,7 @@ func (s *session) reset() {
 	s.endPoint = nil
 	s.Connection = nil
 	s.listener = nil
-	s.reader = nil
+	s.reader.Store(nil)
 	s.writer = nil
 	s.maxMsgLen = 0
 	s.maxWriteMsgLen = 0

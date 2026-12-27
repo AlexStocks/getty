@@ -30,6 +30,32 @@ import (
 	log "github.com/AlexStocks/getty/util"
 )
 
+// applyWSReadLimit snapshots the configured limit before the first read.
+func applyWSReadLimit(ss Session) {
+	s := ss.(*session)
+	s.lock.RLock()
+	ws, ok := s.Connection.(*gettyWSConn)
+	limit := s.maxMsgLen
+	s.lock.RUnlock()
+	if ok && limit > 0 {
+		ws.conn.SetReadLimit(int64(limit))
+	}
+}
+
+// Client.Close and startup agree on the admission point. Never call a user
+// hook or stop the session while holding the client pool lock.
+func (s *session) admitStartup(transition func() bool) bool {
+	if c, ok := s.endPoint.(*client); ok {
+		c.Lock()
+		defer c.Unlock()
+		if c.IsClosed() {
+			s.lifecycle.BeginClose()
+			return false
+		}
+	}
+	return transition()
+}
+
 // callOnOpen invokes the event listener's OnOpen and turns a panic from the user
 // callback into an error. run() executes on the goroutine that accepted (or
 // dialed) the session - for a tcp/udp server that is a goroutine this library
@@ -86,7 +112,7 @@ func (s *session) run() error {
 		return nil
 	}
 	defer s.grWG.Done()
-	if !s.lifecycle.BeginOpen() {
+	if !s.admitStartup(s.lifecycle.BeginOpen) {
 		if s.lifecycle.Stopped() {
 			s.stop()
 			s.gc()
@@ -117,7 +143,7 @@ func (s *session) run() error {
 		return nil
 	}
 
-	if !s.lifecycle.Activate() {
+	if !s.admitStartup(s.lifecycle.Activate) {
 		// OnOpen succeeded but closed the session. Pair it with OnClose without
 		// starting a timer or reader on a stopped connection.
 		s.finishStartup(nil)
@@ -140,6 +166,10 @@ func (s *session) run() error {
 		return err
 	}
 
+	if s.lifecycle.Stopped() {
+		s.finishStartup(nil)
+		return nil
+	}
 	s.grNum.Add(1)
 	s.grWG.Add(1)
 	// start read gr

@@ -36,10 +36,10 @@ import (
 )
 
 func (s *session) readerSnapshot() Reader {
-	s.lock.RLock()
-	reader := s.reader
-	s.lock.RUnlock()
-	return reader
+	if r := s.reader.Load(); r != nil {
+		return *r
+	}
+	return nil
 }
 
 func (s *session) listenerSnapshot() EventListener {
@@ -70,6 +70,9 @@ func (s *session) addTask(pkg any) {
 
 	if endPoint != nil {
 		if pool := endPoint.GetTaskPool(); pool != nil {
+			if lifecycle == nil || lifecycle.Stopped() {
+				return
+			}
 			pool.AddTaskAlways(func() { s.dispatch(lifecycle, pkg) })
 			return
 		}
@@ -292,6 +295,9 @@ func (s *session) handleUDPPackage() error {
 			break
 		}
 
+		if s.lifecycle.Stopped() {
+			return nil
+		}
 		if bufLen == 0 {
 			log.Errorf("conn.read() = bufLen:%d, addr:%s, err:%+v", bufLen, addr, perrors.WithStack(err))
 			continue
@@ -356,6 +362,9 @@ func (s *session) handleWSPackage() error {
 			log.Warnf("%s, [session.handleWSPackage] = error:%+v",
 				s.sessionToken(), perrors.WithStack(err))
 			return perrors.WithStack(err)
+		}
+		if s.lifecycle.Stopped() {
+			return nil
 		}
 		s.UpdateActive()
 		if reader := s.readerSnapshot(); reader != nil {

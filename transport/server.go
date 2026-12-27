@@ -988,9 +988,7 @@ func (s *wsHandler) serveWSRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if ss.maxMsgLen > 0 {
-		conn.SetReadLimit(int64(ss.maxMsgLen))
-	}
+	applyWSReadLimit(ss)
 	// A failed start has already closed the session; it releases the
 	// connection on its own goroutine.
 	if err := ss.run(); err != nil {

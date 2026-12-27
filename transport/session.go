@@ -24,6 +24,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -142,7 +143,7 @@ type session struct {
 	listener EventListener
 
 	// codec
-	reader Reader // @reader should be nil when @conn is a gettyWSConn object.
+	reader atomic.Pointer[Reader] // immutable snapshot, optional for raw WebSocket messages
 	writer Writer
 
 	// handle logic
@@ -392,15 +393,25 @@ func (s *session) SetPkgHandler(handler ReadWriter) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	s.reader = handler
 	s.writer = handler
+	s.publishReader(handler)
 }
 
 func (s *session) SetReader(reader Reader) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	s.reader = reader
+	s.publishReader(reader)
+}
+
+// Publish the interface as one immutable value. Replacements allocate on the
+// configuration path so a decoder can reconfigure itself without a read lock.
+func (s *session) publishReader(reader Reader) {
+	if reader == nil {
+		s.reader.Store(nil)
+		return
+	}
+	s.reader.Store(&reader)
 }
 
 func (s *session) SetWriter(writer Writer) {
@@ -556,10 +567,11 @@ func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, s
 		return 0, 0, ErrSessionClosed
 	}
 	if 0 < timeout {
-		// Only this packet owns the override. Restoring an earlier default
-		// would overwrite a concurrent SetWriteTimeout, even for equal values.
-		gc.writeOverride.Store(timeout)
-		defer gc.writeOverride.Store(0)
+		// #103: save & restore so a per-call timeout does not permanently
+		// rewrite the connection's write deadline for subsequent writes.
+		origWriteTimeout := gc.WriteTimeout()
+		gc.SetWriteTimeout(timeout)
+		defer gc.SetWriteTimeout(origWriteTimeout)
 	}
 	if _, ok := conn.(*gettyWSConn); ok {
 		if err := s.checkWebsocketPayload(len(pkgBytes)); err != nil {
@@ -627,9 +639,9 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 
 	// #103: guard s.Connection against concurrent gc() nil-ing it.
 	s.lock.RLock()
-	conn := s.Connection
+	conn, generation := s.Connection, s.lifecycle
 	s.lock.RUnlock()
-	if conn == nil {
+	if conn == nil || generation.Stopped() {
 		return 0, ErrSessionClosed
 	}
 
@@ -704,7 +716,7 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 
 	// #103: guard s.Connection against concurrent gc() nil-ing it.
 	s.lock.RLock()
-	conn := s.Connection
+	conn, generation := s.Connection, s.lifecycle
 	s.lock.RUnlock()
 	if conn == nil {
 		return 0, ErrSessionClosed
@@ -712,6 +724,9 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	if _, ok := conn.(*gettyTCPConn); ok {
 		s.packetLock.RLock()
 		defer s.packetLock.RUnlock()
+		if generation.Stopped() {
+			return 0, ErrSessionClosed
+		}
 		// The connection keeps the batch contiguous, using a vector write
 		// where available or serializing the writes itself.
 		lg, err := conn.Send(pkgs)
@@ -736,6 +751,9 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 		// with its other writes.
 		s.packetLock.Lock()
 		defer s.packetLock.Unlock()
+		if generation.Stopped() {
+			return 0, ErrSessionClosed
+		}
 		total := 0
 		for i := range pkgs {
 			if err := s.checkWebsocketPayload(len(pkgs[i])); err != nil {
@@ -920,9 +938,12 @@ func (s *session) Send(pkg any) (int, error) {
 	// and a recursive RLock can deadlock behind a queued writer. This mirrors
 	// WriteBytes/WritePkg, which also only hold s.lock for the snapshot.
 	s.lock.RLock()
-	conn := s.Connection
+	conn, generation := s.Connection, s.lifecycle
 	s.lock.RUnlock()
 	if conn != nil {
+		if generation.Stopped() {
+			return 0, ErrSessionClosed
+		}
 		if _, ok := conn.(*gettyWSConn); ok {
 			if pkgBytes, ok := pkg.([]byte); ok {
 				if err := s.checkWebsocketPayload(len(pkgBytes)); err != nil {

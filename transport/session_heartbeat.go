@@ -157,7 +157,7 @@ func (s *session) startHeartbeat() error {
 		// a heartbeatContext (and the whole session) alive. Testing s.done under
 		// the same lock stopHeartbeat() takes makes the test and the install
 		// atomic with respect to stop(). The lock is dropped between attempts.
-		if s.closedLocked() {
+		if s.lifecycle.Stopped() || s.closedLocked() {
 			s.lock.Unlock()
 			return nil
 		}
