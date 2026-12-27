@@ -178,7 +178,7 @@ func TestIssue39HeartbeatWSWritePingDoesNotBlockWheel(t *testing.T) {
 	// the call count so a re-entered tick waiting on writeLock cannot slip past.
 	drained := make(chan struct{})
 	go func() {
-		slowWSCtx.lifecycle.wait()
+		slowWSCtx.lifecycle.Wait()
 		close(drained)
 	}()
 	select {

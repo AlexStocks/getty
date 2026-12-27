@@ -40,6 +40,7 @@ import (
 )
 
 import (
+	lc "github.com/AlexStocks/getty/transport/internal/lifecycle"
 	log "github.com/AlexStocks/getty/util"
 )
 
@@ -392,7 +393,7 @@ func clientSessionActive(ss Session) bool {
 	s := ss.(*session)
 	s.lock.RLock()
 	defer s.lock.RUnlock()
-	return s.Connection != nil && !s.closedLocked()
+	return s.Connection != nil && s.lifecycle.State() == lc.Active
 }
 
 func (c *client) sessionNum() int {
@@ -408,18 +409,6 @@ func (c *client) sessionNum() int {
 	c.Unlock()
 
 	return num
-}
-
-// applyWSReadLimit raises gorilla's read limit from the session's maxMsgLen. It
-// is a no-op for non-websocket connections.
-func applyWSReadLimit(ss Session) {
-	ws, ok := ss.(*session).Connection.(*gettyWSConn)
-	if !ok {
-		return
-	}
-	if maxMsgLen := ss.(*session).maxMsgLen; maxMsgLen > 0 {
-		ws.conn.SetReadLimit(int64(maxMsgLen))
-	}
 }
 
 func (c *client) connect() bool {
@@ -439,8 +428,15 @@ func (c *client) connect() bool {
 	// peer close must be throttled even if the session never reaches the pool.
 	c.lastConnect = time.Now()
 	c.Unlock()
-	err = callNewSession(newSession, ss)
-	if err == nil {
+	candidate := ss.(*session)
+	if !candidate.beginStartup() {
+		return false
+	}
+	defer candidate.grWG.Done()
+	if !c.IsClosed() {
+		candidate.invokeCallback(func() { err = callNewSession(newSession, ss) })
+	}
+	if err == nil && !c.IsClosed() && !candidate.lifecycle.Stopped() {
 		// NewSessionCallback is the documented place to ask for a bigger
 		// maxMsgLen, and gorilla's read limit can only change before the first
 		// read, so it has to be applied here and not while dialing - doing it
@@ -504,11 +500,10 @@ func (c *client) connect() bool {
 		c.Unlock()
 		return true
 	}
-	// don't distinguish between tcp connection and websocket connection. Because
-	// gorilla/websocket/conn.go:(Conn)Close also invoke net.Conn.Close()
-	if cerr := ss.Conn().Close(); cerr != nil {
-		log.Warnf("failed to close conn: %+v", cerr)
-	}
+	// The candidate has no read loop yet. Keep it registered until all
+	// callbacks and transport cleanup have been handed off to this generation.
+	candidate.Close()
+	candidate.gc()
 	return false
 }
 
@@ -566,11 +561,11 @@ func (c *client) waitReconnect() bool {
 // (single-flight). After the client is closed the returned channel closes
 // immediately and no loop is started.
 func (c *client) runReconnect() <-chan struct{} {
-	done := make(chan struct{})
 	c.Lock()
 	select {
 	case <-c.done:
 		c.Unlock()
+		done := make(chan struct{})
 		close(done)
 		return done
 	default:
@@ -578,11 +573,12 @@ func (c *client) runReconnect() <-chan struct{} {
 
 	if c.reconnectDone != nil {
 		c.reconnectPending = true
-		done = c.reconnectDone
+		done := c.reconnectDone
 		c.Unlock()
 		return done
 	}
 
+	done := make(chan struct{})
 	c.reconnectDone = done
 	c.reconnectPending = true
 	c.Unlock()

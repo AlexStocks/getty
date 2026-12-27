@@ -202,8 +202,8 @@ func TestResetCallbackContract(t *testing.T) {
 			if ss.callbackDepth.Load() != 0 || ss.grNum.Load() != 0 {
 				t.Fatal("reset completed with active callbacks or read goroutines")
 			}
-			if oldLifecycle.acquire() {
-				oldLifecycle.release()
+			if oldLifecycle.TryAcquire() {
+				oldLifecycle.Release()
 				t.Fatal("old lifecycle accepted new work")
 			}
 		})
@@ -502,7 +502,7 @@ func TestResetResultSurvivesRetry(t *testing.T) {
 		}
 	}
 	// The failed reset stopped the lifecycle but did not clear the connection.
-	ss.lifecycle.wait()
+	ss.lifecycle.Wait()
 	ss.lock.Lock()
 	ss.Connection = newGettyTCPConn(&eofDataNetConn{})
 	ss.lock.Unlock()

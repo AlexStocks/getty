@@ -1458,7 +1458,7 @@ func TestNewWSClient(t *testing.T) {
 	assert.True(t, serverSession.IsClosed())
 
 	ss.SetReader(nil)
-	assert.Nil(t, ss.(*session).reader)
+	assert.Nil(t, ss.(*session).readerSnapshot())
 	ss.SetWriter(nil)
 	assert.Nil(t, ss.(*session).writer)
 	assert.Nil(t, ss.(*session).GetAttribute("hello"))
