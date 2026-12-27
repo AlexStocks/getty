@@ -22,9 +22,6 @@ import (
 	"compress/flate"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -32,41 +29,6 @@ import (
 import (
 	"github.com/gorilla/websocket"
 )
-
-// newCompressedWSTestConnPair negotiates permessage-deflate on both endpoints.
-func newCompressedWSTestConnPair(t testing.TB) (server, client *websocket.Conn) {
-	t.Helper()
-	upgrader := websocket.Upgrader{EnableCompression: true}
-	serverCh := make(chan *websocket.Conn, 1)
-	errCh := make(chan error, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			errCh <- err
-			return
-		}
-		serverCh <- conn
-	}))
-	t.Cleanup(srv.Close)
-	dialer := websocket.Dialer{EnableCompression: true, HandshakeTimeout: 3 * time.Second}
-	client, resp, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	select {
-	case server = <-serverCh:
-	case err := <-errCh:
-		t.Fatal(err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("websocket upgrade did not complete")
-	}
-	t.Cleanup(func() { _ = server.Close() })
-	return server, client
-}
 
 // wsReceiveLimitReader records decoder calls while reporting only a short
 // package, so its reported length cannot enforce the WebSocket message limit.

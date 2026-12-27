@@ -19,9 +19,7 @@ package getty
 
 import (
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -30,169 +28,111 @@ import (
 
 import (
 	gxtime "github.com/dubbogo/gost/time"
-
-	"github.com/gorilla/websocket"
 )
 
-// TestIssue39HeartbeatOnCronDoesNotBlockWheel verifies that a slow OnCron
-// without a task pool does not stall other sessions sharing the timer wheel,
-// and that ticks for the busy session do not overlap.
-func TestIssue39HeartbeatOnCronDoesNotBlockWheel(t *testing.T) {
-	wheel := privateTimerWheel(t)
-	entered, release, fast := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	newContext := func(hook func(Session)) *heartbeatContext {
-		s := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
-		s.SetEventListener(&resetContractListener{target: "cron", hook: hook})
-		t.Cleanup(func() { waitForReset(t, s.ResetAsync()) })
-		return &heartbeatContext{session: s, lifecycle: s.lifecycle}
+// A tick returns when the wheel has dispatched (or skipped) the work.
+// The actual ping and OnCron may still be blocked on another goroutine.
+func dispatchHeartbeatTick(t *testing.T, wheel *gxtime.TimerWheel, ctx *heartbeatContext) {
+	t.Helper()
+	done := make(chan error, 1)
+	tick := func(id gxtime.TimerID, now time.Time, arg any) error {
+		err := heartbeat(id, now, arg)
+		done <- err
+		return err
 	}
-	slowCtx := newContext(func(Session) {
-		if calls.Add(1) == 1 {
-			close(entered)
-		}
-		<-release
-	})
-	fastCtx := newContext(func(Session) { close(fast) })
-	defer close(release)
-
-	schedule := func(ctx *heartbeatContext) {
-		t.Helper()
-		if _, err := wheel.AddTimer(heartbeat, gxtime.TimerOnce, time.Millisecond, ctx); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := wheel.AddTimer(tick, gxtime.TimerOnce, time.Millisecond, ctx); err != nil {
+		t.Fatal(err)
 	}
-	schedule(slowCtx)
 	select {
-	case <-entered:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("heartbeat dispatch: %v", err)
+		}
 	case <-time.After(time.Second):
-		t.Fatal("slow callback did not start")
-	}
-	schedule(slowCtx)
-	schedule(fastCtx)
-	select {
-	case <-fast:
-	case <-time.After(time.Second):
-		t.Fatal("slow session blocked another session on the wheel")
-	}
-	if n := calls.Load(); n != 1 {
-		t.Fatalf("overlapping slow callbacks: %d", n)
+		t.Fatal("timer wheel blocked dispatching heartbeat")
 	}
 }
 
-// TestIssue39HeartbeatWSWritePingDoesNotBlockWheel verifies that a blocked
-// WebSocket writePing without a task pool does not stall the shared timer wheel
-// and skips overlapping ticks until the in-flight ping completes.
-func TestIssue39HeartbeatWSWritePingDoesNotBlockWheel(t *testing.T) {
-	wheel := privateTimerWheel(t)
+func newTCPHeartbeat(t *testing.T, hook func(Session)) *heartbeatContext {
+	t.Helper()
+	s := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
+	s.SetEventListener(&resetContractListener{target: "cron", hook: hook})
+	t.Cleanup(func() { waitForReset(t, s.ResetAsync()) })
+	return &heartbeatContext{session: s, lifecycle: s.lifecycle}
+}
 
-	upgrader := websocket.Upgrader{}
-	srvConnCh := make(chan *websocket.Conn, 1)
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		srvConnCh <- c
-	}))
-	defer httpSrv.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http")
-	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("websocket dial failed: %v", err)
-	}
-	defer func() { _ = clientConn.Close() }()
-	srvConn := <-srvConnCh
-	defer func() { _ = srvConn.Close() }()
-
-	wsSess := newWSSession(srvConn, newServer(WS_SERVER, WithWebsocketServerPath("/ws"))).(*session)
-	var wsCronCalls atomic.Int32
-	wsCronDone := make(chan struct{})
-	wsSess.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) {
-		if wsCronCalls.Add(1) == 1 {
-			close(wsCronDone)
-		}
-	}})
-	t.Cleanup(func() { waitForReset(t, wsSess.ResetAsync()) })
-
-	// Hold writeLock so wsConn.writePing() blocks before reaching OnCron.
-	wsConn := wsSess.Connection.(*gettyWSConn)
-	wsConn.writeLock.Lock()
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			wsConn.writeLock.Unlock()
-		}
-	}()
-
-	slowWSCtx := &heartbeatContext{session: wsSess, lifecycle: wsSess.lifecycle}
-	fast := make(chan struct{})
-	fastSess := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
-	fastSess.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) { close(fast) }})
-	t.Cleanup(func() { waitForReset(t, fastSess.ResetAsync()) })
-	fastCtx := &heartbeatContext{session: fastSess, lifecycle: fastSess.lifecycle}
-
-	wsTicksDone := make(chan struct{}, 2)
-	wsHeartbeat := func(id gxtime.TimerID, now time.Time, arg any) error {
-		err := heartbeat(id, now, arg)
-		wsTicksDone <- struct{}{}
-		return err
-	}
-	schedule := func(fn gxtime.TimerFunc, ctx *heartbeatContext) {
-		t.Helper()
-		if _, err := wheel.AddTimer(fn, gxtime.TimerOnce, time.Millisecond, ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	schedule(wsHeartbeat, slowWSCtx)
-	schedule(wsHeartbeat, slowWSCtx)
-	schedule(heartbeat, fastCtx)
-
+// Repeat a busy session's tick, then prove a different session can run
+// before releasing the first one. No more work is scheduled after this.
+func checkBusyHeartbeat(t *testing.T, wheel *gxtime.TimerWheel, slow *heartbeatContext, release func()) {
+	t.Helper()
+	ran := make(chan struct{})
+	fast := newTCPHeartbeat(t, func(Session) { close(ran) })
+	dispatchHeartbeatTick(t, wheel, slow)
+	dispatchHeartbeatTick(t, wheel, fast)
 	select {
-	case <-fast:
+	case <-ran:
 	case <-time.After(time.Second):
-		t.Fatal("blocked WebSocket writePing stalled another session on the wheel")
+		t.Fatal("busy heartbeat stalled another session")
 	}
-
-	// Confirm both slow WS ticks have returned from heartbeat() before
-	// waiting on slowWSCtx.lifecycle, so no concurrent Add can race with Wait.
-	for i := range 2 {
-		select {
-		case <-wsTicksDone:
-		case <-time.After(time.Second):
-			t.Fatalf("slow WebSocket tick %d did not finish scheduling", i+1)
-		}
-	}
-
-	wsConn.writeLock.Unlock()
-	unlocked = true
-
-	select {
-	case <-wsCronDone:
-	case <-time.After(time.Second):
-		t.Fatal("WebSocket OnCron did not run after writePing unblocked")
-	}
-
-	// Wait for all acquired heartbeat goroutines to finish before asserting
-	// the call count so a re-entered tick waiting on writeLock cannot slip past.
+	release()
+	// All ticks returned, so Wait cannot race with new admissions. Join
+	// even a wrongly admitted second worker before checking call counts.
 	drained := make(chan struct{})
-	go func() {
-		slowWSCtx.lifecycle.Wait()
-		close(drained)
-	}()
+	go func() { slow.lifecycle.Wait(); close(drained) }()
 	select {
 	case <-drained:
 	case <-time.After(time.Second):
-		t.Fatal("in-flight WebSocket heartbeat goroutines did not finish")
-	}
-
-	if n := wsCronCalls.Load(); n != 1 {
-		t.Fatalf("overlapping WebSocket heartbeats: %d, want 1", n)
+		t.Fatal("heartbeat did not finish after release")
 	}
 }
 
-func TestIssue39HeartbeatResumesAfterSlowTick(t *testing.T) {
+func TestHeartbeatOnCronDoesNotBlockWheel(t *testing.T) {
+	wheel := privateTimerWheel(t)
+	entered, hold := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	var calls atomic.Int32
+	slow := newTCPHeartbeat(t, func(Session) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-hold
+	})
+	dispatchHeartbeatTick(t, wheel, slow)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("slow OnCron did not start")
+	}
+	checkBusyHeartbeat(t, wheel, slow, release)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("OnCron calls = %d, want 1", got)
+	}
+}
+
+func TestHeartbeatWSWritePingDoesNotBlockWheel(t *testing.T) {
+	wheel := privateTimerWheel(t)
+	srvConn, _ := newWSTestConnPair(t)
+	s := newWSSession(srvConn, newServer(WS_SERVER, WithWebsocketServerPath("/ws"))).(*session)
+	t.Cleanup(func() { waitForReset(t, s.ResetAsync()) })
+	var calls atomic.Int32
+	s.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) { calls.Add(1) }})
+	slow := &heartbeatContext{session: s, lifecycle: s.lifecycle}
+
+	// Block the ping before OnCron. The second tick must be skipped while
+	// the first owns the heartbeat, even if its goroutine has not run yet.
+	conn := s.Connection.(*gettyWSConn)
+	conn.writeLock.Lock()
+	release := sync.OnceFunc(conn.writeLock.Unlock)
+	defer release()
+	dispatchHeartbeatTick(t, wheel, slow)
+	checkBusyHeartbeat(t, wheel, slow, release)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("OnCron calls after ping unblocked = %d, want 1", got)
+	}
+}
+
+func TestHeartbeatResumesAfterSlowTick(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
 		hold := make(chan struct{})
@@ -224,19 +164,11 @@ func TestIssue39HeartbeatResumesAfterSlowTick(t *testing.T) {
 	})
 }
 
-func TestIssue39HeartbeatPanicRecoveryAndSessionClose(t *testing.T) {
+func TestHeartbeatClosesSessionOnCronPanic(t *testing.T) {
 	wheel := privateTimerWheel(t)
-	s := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
-	s.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) {
-		panic("issue39 cron panic")
-	}})
-	t.Cleanup(func() { waitForReset(t, s.ResetAsync()) })
-	ctx := &heartbeatContext{session: s, lifecycle: s.lifecycle}
-
-	if _, err := wheel.AddTimer(heartbeat, gxtime.TimerOnce, time.Millisecond, ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !waitUntil(time.Second, s.IsClosed) {
+	ctx := newTCPHeartbeat(t, func(Session) { panic("cron panic") })
+	dispatchHeartbeatTick(t, wheel, ctx)
+	if !waitUntil(time.Second, ctx.session.IsClosed) {
 		t.Fatal("panicking OnCron did not close session")
 	}
 	if err := heartbeat(0, time.Time{}, ctx); !errors.Is(err, ErrSessionClosed) {
@@ -244,10 +176,10 @@ func TestIssue39HeartbeatPanicRecoveryAndSessionClose(t *testing.T) {
 	}
 }
 
-// TestIssue39HeartbeatResetFencesSpawnedGoroutine verifies that ResetAsync
+// TestHeartbeatResetFencesSpawnedGoroutine verifies that ResetAsync
 // fences any goroutine spawned by heartbeat even if ResetAsync is requested
 // immediately, and that ctx.running is cleared before ResetAsync completes.
-func TestIssue39HeartbeatResetFencesSpawnedGoroutine(t *testing.T) {
+func TestHeartbeatResetFencesSpawnedGoroutine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
 		s.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) {}})
