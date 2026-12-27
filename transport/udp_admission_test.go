@@ -24,6 +24,8 @@ import (
 	"time"
 )
 
+import log "github.com/AlexStocks/getty/util"
+
 type udpAdmissionProbe struct {
 	recordingEventListener
 	delivered chan any
@@ -99,6 +101,15 @@ func TestUDPDatagramAdmission(t *testing.T) {
 
 // Follow each rejected datagram with a valid marker to bound in-flight work.
 func BenchmarkUDPRejectOversize(b *testing.B) {
+	level := log.GetLoggerLevel()
+	if err := log.SetLoggerLevel(log.LoggerLevelFatal); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		if err := log.SetLoggerLevel(level); err != nil {
+			b.Error(err)
+		}
+	})
 	sender, p := newUDPAdmissionProbe(b)
 	large, marker := make([]byte, 8192), []byte("ready")
 	b.ReportAllocs()
