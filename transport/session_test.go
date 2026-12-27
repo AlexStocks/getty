@@ -1151,7 +1151,7 @@ func TestStatAndConnAreSafeDuringGC(t *testing.T) {
 // newWSTestConnPair returns a connected pair of WebSocket connections: the
 // server side, to be wrapped into the session under test, and the client side,
 // used to observe the exact message framing that session produces.
-func newWSTestConnPair(t *testing.T) (server, client *websocket.Conn) {
+func newWSTestConnPair(t testing.TB) (server, client *websocket.Conn) {
 	t.Helper()
 
 	var (
@@ -1729,6 +1729,59 @@ func TestWebsocketPayloadAboveWriteLimitIsDetected(t *testing.T) {
 			if got := ss.websocketPayloadTooLarge(test.payload); got != test.want {
 				t.Fatalf("websocketPayloadTooLarge(%d) with maxMsgLen %d and maxWriteMsgLen %d = %v, want %v",
 					test.payload, test.maxMsgLen, test.maxWriteMsgLen, got, test.want)
+			}
+		})
+	}
+}
+
+func TestWSArrayLimitReportsDeliveredPrefix(t *testing.T) {
+	server, peer := newWSTestConnPair(t)
+	s := newWSSession(server, nil).(*session)
+	s.SetMaxWriteMsgLen(3)
+	n, err := s.WriteBytesArray([]byte("one"), []byte("four"), []byte("end"))
+	if n != 3 || err == nil {
+		t.Fatalf("expected three bytes and limit error, got %d, %v", n, err)
+	}
+	if _, err := s.WriteBytes([]byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"one", "two"} {
+		kind, data := readWSMessage(t, peer)
+		if kind != websocket.BinaryMessage || string(data) != want {
+			t.Fatalf("got frame %d %q, want binary %q", kind, data, want)
+		}
+	}
+}
+
+func BenchmarkWSWriteFrames(b *testing.B) {
+	for _, count := range []int{1, 8, 32} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			server, peer := newWSTestConnPair(b)
+			s := newWSSession(server, nil).(*session)
+			frames := make([][]byte, count)
+			for i := range frames {
+				frames[i] = bytes.Repeat([]byte{byte(i)}, 32)
+			}
+			b.SetBytes(int64(32 * count))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var n int
+				var err error
+				if count == 1 {
+					n, err = s.WriteBytes(frames[0])
+				} else {
+					n, err = s.WriteBytesArray(frames...)
+				}
+				if err != nil || n != 32*count {
+					b.Fatalf("wrote %d bytes: %v", n, err)
+				}
+				for _, want := range frames {
+					kind, got, err := peer.ReadMessage()
+					if err != nil || kind != websocket.BinaryMessage || !bytes.Equal(got, want) {
+						b.Fatalf("unexpected frame %d (%d bytes): %v", kind, len(got), err)
+					}
+				}
 			}
 		})
 	}
