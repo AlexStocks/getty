@@ -37,6 +37,7 @@ var (
 // If there are too many client connections or u do not want to connect a server again, u can return non-nil error. And
 // then getty will close the new session. On a server it runs on a per-connection goroutine, so callbacks for different
 // connections may run concurrently; a TLS connection has already completed its handshake when the callback runs.
+// Before returning nil, install an event listener and a writer. Missing either rejects the session before OnOpen.
 type NewSessionCallback func(Session) error
 
 // Reader is used to unmarshal a complete pkg from buffer
