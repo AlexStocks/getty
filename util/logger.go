@@ -18,6 +18,7 @@
 package getty
 
 import (
+	"sync"
 	"sync/atomic"
 )
 
@@ -69,6 +70,7 @@ var (
 	// instead of a plain variable.
 	log atomic.Pointer[Logger]
 
+	loggerConfigMu         sync.Mutex // configuration writers only; never on the logging path
 	zapLoggerConfig        = zap.NewDevelopmentConfig()
 	zapLoggerEncoderConfig = zapcore.EncoderConfig{
 		TimeKey:        "time",
@@ -132,19 +134,34 @@ func GetLogger() Logger {
 // installed with SetLogger is replaced - the level of a custom logger cannot be
 // set through here.
 func SetLoggerLevel(level LoggerLevel) error {
-	// Mutate the existing AtomicLevel instead of assigning a new one: the field
-	// is read by IsDebugEnabled/GetLoggerLevel from other goroutines (both sit
-	// on the per-connection paths), and replacing it would race with those reads.
-	// AtomicLevel exists to be updated in place; Build() still has to run to
-	// rebuild the logger the new level applies to.
-	zapLoggerConfig.Level.SetLevel(zapcore.Level(level))
-	zapLogger, err := zapLoggerConfig.Build()
-	if err != nil {
-		return err
-	}
-	storeLogger(zapLogger.Sugar())
+	for {
+		cfg := loggerConfigSnapshot()
+		logger, err := cfg.Build()
+		if err != nil {
+			return err
+		}
 
-	return nil
+		loggerConfigMu.Lock()
+		// Caller information can only be disabled. If that happened during
+		// Build, retry once rather than publishing the old caller policy.
+		if cfg.DisableCaller != zapLoggerConfig.DisableCaller {
+			loggerConfigMu.Unlock()
+			continue
+		}
+		// All snapshots share the same AtomicLevel. Never replace that field
+		// while IsDebugEnabled and GetLoggerLevel read it without a lock.
+		zapLoggerConfig.Level.SetLevel(zapcore.Level(level))
+		storeLogger(logger.Sugar())
+		loggerConfigMu.Unlock()
+		return nil
+	}
+}
+
+// Build can open sinks. Copy the config under the lock, then build outside it.
+func loggerConfigSnapshot() zap.Config {
+	loggerConfigMu.Lock()
+	defer loggerConfigMu.Unlock()
+	return zapLoggerConfig
 }
 
 // debugEnabler is the optional interface a Logger implements to report whether it
@@ -185,14 +202,19 @@ func GetLoggerLevel() LoggerLevel {
 // SetLoggerCallerDisable disable caller info in production env for performance improve.
 // It is highly recommended that you execute this method in a production environment.
 func SetLoggerCallerDisable() error {
-	zapLoggerConfig.Development = false
-	zapLoggerConfig.DisableCaller = true
-	zapLogger, err := zapLoggerConfig.Build()
+	cfg := loggerConfigSnapshot()
+	cfg.Development = false
+	cfg.DisableCaller = true
+	logger, err := cfg.Build()
 	if err != nil {
 		return err
 	}
-	storeLogger(zapLogger.Sugar())
 
+	loggerConfigMu.Lock()
+	zapLoggerConfig.Development = false
+	zapLoggerConfig.DisableCaller = true
+	storeLogger(logger.Sugar())
+	loggerConfigMu.Unlock()
 	return nil
 }
 
