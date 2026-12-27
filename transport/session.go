@@ -566,7 +566,7 @@ func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, s
 	// #112: unwrap from the snapshot taken above; calling s.gettyConn() here
 	// would take s.lock again.
 	gc := gettyConnOf(conn)
-	if conn == nil || gc == nil {
+	if conn == nil || gc == nil || lifecycle.Stopped() {
 		return 0, 0, ErrSessionClosed
 	}
 	if 0 < timeout {

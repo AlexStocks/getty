@@ -195,3 +195,11 @@ func TestWSServerCloseDuringOpenSkipsActivation(t *testing.T) {
 		t.Fatalf("heartbeat attempts=%d closes=%d", wheel.attempts.Load(), listener.closes.Load())
 	}
 }
+
+func TestWritePkgRechecksAfterWriterClose(t *testing.T) {
+	s := newTCPSession(&eofDataNetConn{}, nil).(*session)
+	s.SetWriter(resetContractCodec{hook: func(ss Session) { ss.Close() }})
+	if _, n, err := s.WritePkg("x", 0); n != 0 || !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("wrote %d after Close, err=%v", n, err)
+	}
+}
