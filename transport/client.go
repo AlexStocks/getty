@@ -396,19 +396,33 @@ func clientSessionActive(ss Session) bool {
 	return s.Connection != nil && s.lifecycle.State() == lc.Active
 }
 
-func (c *client) sessionNum() int {
-	var num int
-
-	c.Lock()
+// activeCountLocked also removes sessions that are draining, closed or
+// detached. The caller holds the client lock.
+func (c *client) activeCountLocked() int {
 	for s := range c.ssMap {
 		if !clientSessionActive(s) {
 			delete(c.ssMap, s)
 		}
 	}
-	num = len(c.ssMap)
-	c.Unlock()
+	return len(c.ssMap)
+}
 
-	return num
+func (c *client) sessionNum() int {
+	c.Lock()
+	defer c.Unlock()
+	return c.activeCountLocked()
+}
+
+// Map size bounds the number of active sessions from above. During a
+// successful fill, only the final capacity check needs to inspect sessions.
+func (c *client) poolFullLocked() bool {
+	return len(c.ssMap) >= c.number && c.activeCountLocked() >= c.number
+}
+
+func (c *client) poolFull() bool {
+	c.Lock()
+	defer c.Unlock()
+	return c.poolFullLocked()
 }
 
 func (c *client) connect() bool {
@@ -469,15 +483,11 @@ func (c *client) connect() bool {
 // the current attempt or schedules a replacement, never both.
 func (c *client) registerCandidate(s *session) bool {
 	c.Lock()
-	// #130: prune and check capacity under the same lock as insertion.
-	for existing := range c.ssMap {
-		if !clientSessionActive(existing) {
-			delete(c.ssMap, existing)
-		}
-	}
+	// #130: recheck under the insertion lock even after a successful dial.
+	full := c.poolFullLocked()
 	s.lock.Lock()
 	active := s.Connection != nil && s.lifecycle.State() == lc.Active
-	accepted := active && c.ssMap != nil && len(c.ssMap) < c.number
+	accepted := active && c.ssMap != nil && !full
 	if accepted {
 		s.pendingAdmission = false
 		c.ssMap[s] = struct{}{}
@@ -610,14 +620,13 @@ func (c *client) reConnect() {
 	if maxReconnectAttempts == 0 {
 		maxReconnectAttempts = defaultMaxReconnectAttempts
 	}
-	connPoolSize := c.number
 	for reconnectAttempts < maxReconnectAttempts {
 		if c.IsClosed() {
 			log.Warnf("client{peer:%s} goroutine exit now.", c.addr)
 			return
 		}
 
-		if connPoolSize <= c.sessionNum() {
+		if c.poolFull() {
 			return
 		}
 		if !c.waitReconnect() {
@@ -628,7 +637,8 @@ func (c *client) reConnect() {
 			continue
 		}
 		reconnectAttempts++
-		if c.IsClosed() || connPoolSize <= c.sessionNum() || reconnectAttempts >= maxReconnectAttempts {
+		// Reclaim stale entries even if a failed fill never reaches capacity.
+		if c.IsClosed() || c.sessionNum() >= c.number || reconnectAttempts >= maxReconnectAttempts {
 			return
 		}
 
@@ -658,12 +668,31 @@ func (c *client) stop() {
 		c.ssMap = nil
 		c.Unlock()
 
-		for s := range sessions {
-			s.RemoveAttribute(sessionClientKey)
-			s.RemoveAttribute(ignoreReconnectKey)
-			s.Close()
+		for ss := range sessions {
+			c.closeMember(ss.(*session))
 		}
 	})
+}
+
+// A partially filled map can still contain reset sessions. Pin a live
+// generation through Close so Reset cannot replace it after the check.
+// Draining sessions still belong to this client and must be interrupted.
+func (c *client) closeMember(s *session) {
+	s.lock.RLock()
+	owner, generation, once := s.endPoint, s.lifecycle, s.once
+	s.lock.RUnlock()
+	if owner != c {
+		return
+	}
+	if !generation.TryAcquire() {
+		// ResetAsync has closed admission but its worker may not have run yet.
+		s.stopGeneration(once, generation)
+		return
+	}
+	defer generation.Release()
+	s.RemoveAttribute(sessionClientKey)
+	s.RemoveAttribute(ignoreReconnectKey)
+	s.Close()
 }
 
 func (c *client) IsClosed() bool {
