@@ -734,11 +734,10 @@ func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, s
 		return 0, 0, ErrSessionClosed
 	}
 	if 0 < timeout {
-		// #103: save & restore so a per-call timeout does not permanently
-		// rewrite the connection's write deadline for subsequent writes.
-		origWriteTimeout := gc.WriteTimeout()
-		gc.SetWriteTimeout(timeout)
-		defer gc.SetWriteTimeout(origWriteTimeout)
+		// Only this packet owns the override. Restoring an earlier default
+		// would overwrite a concurrent SetWriteTimeout, even for equal values.
+		gc.writeOverride.Store(timeout)
+		defer gc.writeOverride.Store(0)
 	}
 	if _, ok := conn.(*gettyWSConn); ok {
 		if err := s.checkWebsocketPayload(len(pkgBytes)); err != nil {
@@ -1864,6 +1863,11 @@ func (s *session) WriteTimeout() time.Duration {
 	}
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	// Public callers observe the configured default, including during an
+	// exclusive packet write. Only the transport uses the effective timeout.
+	if c := gettyConnOf(s.Connection); c != nil {
+		return c.wTimeout.Load()
+	}
 	if s.Connection != nil {
 		return s.Connection.WriteTimeout()
 	}
