@@ -842,6 +842,19 @@ var buffersScratchPool = sync.Pool{
 	},
 }
 
+// writeRawBatch lends WriteTo the pooled header itself. Keep the original
+// view because WriteTo advances the slice, including on partial failure.
+func writeRawBatch(w io.Writer, scratch *[][]byte, batch [][]byte) (int64, error) {
+	*scratch = append((*scratch)[:0], batch...)
+	used := *scratch
+	n, err := (*net.Buffers)(scratch).WriteTo(w)
+	// Every return clears the full copied range. Spare capacity was already
+	// cleared by the previous user, even if that batch was much larger.
+	clear(used)
+	*scratch = used[:0]
+	return n, err
+}
+
 // Send writes a single payload or a batch to the TCP connection.
 func (t *gettyTCPConn) Send(pkg any) (int, error) {
 	return t.send(pkg, true)
@@ -914,12 +927,7 @@ func (t *gettyTCPConn) writePackage(pkg any, writer io.Writer, codecEnabled bool
 			// net.Buffers consumes slice headers. Give it a pooled copy so the
 			// caller can reuse the batch without copying the payloads.
 			scratch := buffersScratchPool.Get().(*[][]byte)
-			*scratch = append((*scratch)[:0], p...)
-			buffers := net.Buffers(*scratch)
-			n, err := buffers.WriteTo(t.conn)
-			// Clear even the headers left unconsumed by a failed write.
-			clear((*scratch)[:cap(*scratch)])
-			*scratch = (*scratch)[:0]
+			n, err := writeRawBatch(t.conn, scratch, p)
 			buffersScratchPool.Put(scratch)
 			return int(n), true, err
 		}
