@@ -65,3 +65,16 @@ Reader includes a test codec converting a byte slice to a string.
 The setter spends 16 B per non-nil replacement to avoid taking a read lock per
 frame. Absolute timings vary across runs. Compare paired samples and include
 end-to-end traffic before drawing throughput or tail-latency conclusions.
+
+### Loopback check
+
+Six alternating runs against 4a5dc7d, 1 KiB frames, 250 ms per sample, four
+logical CPUs, before integrating #247. The median per-run P99 was 1.18 → 1.01 ms
+for TCP and 1.37 → 1.07 ms for WebSocket. Allocations per round trip fell from
+11 to 9 and 25 to 23 respectively. TCP with eight requests in flight measured
+39.5 → 40.6 MB/s. Throughput varied substantially between runs. Treat these
+numbers as a smoke test and repeat on dedicated hardware for release decisions.
+
+```sh
+go test ./benchmark -run '^$' -bench 'BenchmarkEchoPingPong/(tcp|ws)/^1K$|BenchmarkEchoPipeline/^inflight=8$/^1K$' -cpu=4 -benchmem -benchtime=250ms -count=6
+```
