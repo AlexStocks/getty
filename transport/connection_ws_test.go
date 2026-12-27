@@ -21,9 +21,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,36 +29,6 @@ import (
 import (
 	"github.com/gorilla/websocket"
 )
-
-// newWSClientConn returns a getty WebSocket connection backed by a test server.
-func newWSClientConn(t *testing.T) *gettyWSConn {
-	t.Helper()
-
-	upgrader := websocket.Upgrader{}
-	serverConnCh := make(chan *websocket.Conn, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		serverConnCh <- conn
-	}))
-	t.Cleanup(srv.Close)
-
-	clientWS, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	serverWS := <-serverConnCh
-	t.Cleanup(func() {
-		_ = clientWS.Close()
-		_ = serverWS.Close()
-	})
-	return newGettyWSConn(clientWS)
-}
 
 // TestWSConcurrentWriteDeadlines exercises all Getty WebSocket write paths
 // together. Run with -race to detect unsynchronized Gorilla deadline updates.
@@ -182,7 +149,8 @@ func TestWSConcurrentWriteDeadlines(t *testing.T) {
 // returning len(p) alongside the error inflates the caller's success count
 // (session.WritePkg uses it as successCount).
 func TestWSSendReturnsZeroOnError(t *testing.T) {
-	client := newWSClientConn(t)
+	_, clientWS := newWSTestConnPair(t)
+	client := newGettyWSConn(clientWS)
 
 	payload := []byte("ws-payload")
 	if n, err := client.Send(payload); err != nil || n != len(payload) {

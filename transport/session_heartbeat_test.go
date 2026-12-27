@@ -19,9 +19,6 @@ package getty
 
 import (
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -30,8 +27,6 @@ import (
 
 import (
 	gxtime "github.com/dubbogo/gost/time"
-
-	"github.com/gorilla/websocket"
 )
 
 // TestIssue39HeartbeatOnCronDoesNotBlockWheel verifies that a slow OnCron
@@ -86,26 +81,7 @@ func TestIssue39HeartbeatOnCronDoesNotBlockWheel(t *testing.T) {
 func TestIssue39HeartbeatWSWritePingDoesNotBlockWheel(t *testing.T) {
 	wheel := privateTimerWheel(t)
 
-	upgrader := websocket.Upgrader{}
-	srvConnCh := make(chan *websocket.Conn, 1)
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		srvConnCh <- c
-	}))
-	defer httpSrv.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http")
-	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("websocket dial failed: %v", err)
-	}
-	defer func() { _ = clientConn.Close() }()
-	srvConn := <-srvConnCh
-	defer func() { _ = srvConn.Close() }()
-
+	srvConn, _ := newWSTestConnPair(t)
 	wsSess := newWSSession(srvConn, newServer(WS_SERVER, WithWebsocketServerPath("/ws"))).(*session)
 	var wsCronCalls atomic.Int32
 	wsCronDone := make(chan struct{})

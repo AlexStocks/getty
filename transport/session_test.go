@@ -25,8 +25,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -1152,48 +1150,6 @@ func TestStatAndConnAreSafeDuringGC(t *testing.T) {
 	}
 }
 
-// newWSTestConnPair returns a connected pair of WebSocket connections: the
-// server side, to be wrapped into the session under test, and the client side,
-// used to observe the exact message framing that session produces.
-func newWSTestConnPair(t testing.TB) (server, client *websocket.Conn) {
-	t.Helper()
-
-	var (
-		upgrader = websocket.Upgrader{}
-		serverCh = make(chan *websocket.Conn, 1)
-		errCh    = make(chan error, 1)
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			errCh <- err
-			return
-		}
-		serverCh <- conn
-	}))
-	t.Cleanup(srv.Close)
-
-	client, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial websocket test server: %v", err)
-	}
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	t.Cleanup(func() { _ = client.Close() })
-
-	select {
-	case server = <-serverCh:
-	case upgradeErr := <-errCh:
-		t.Fatalf("upgrade websocket test connection: %v", upgradeErr)
-	case <-time.After(5 * time.Second):
-		t.Fatal("websocket test server did not hand over the upgraded connection")
-	}
-	t.Cleanup(func() { _ = server.Close() })
-
-	return server, client
-}
-
 // readWSMessage reads one message from the peer side of a test WS pair.
 func readWSMessage(t *testing.T, conn *websocket.Conn) (int, []byte) {
 	t.Helper()
@@ -1628,49 +1584,16 @@ func (c *gatedWriteConn) Write(p []byte) (int, error) {
 func newGatedWSPair(t *testing.T) (ss *session, gated *gatedWriteConn, peer *websocket.Conn) {
 	t.Helper()
 
-	var (
-		upgrader = websocket.Upgrader{}
-		serverCh = make(chan *websocket.Conn, 1)
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		serverCh <- conn
-	}))
-	t.Cleanup(srv.Close)
-
-	gatedCh := make(chan *gatedWriteConn, 1)
-	dialer := websocket.Dialer{
-		NetDial: func(network, addr string) (net.Conn, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+	peer, clientWS := dialWSTestPair(t, websocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
-			conn := &gatedWriteConn{Conn: raw}
-			gatedCh <- conn
-			return conn, nil
+			gated = &gatedWriteConn{Conn: raw}
+			return gated, nil
 		},
-	}
-	clientWS, resp, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatalf("dial websocket test server: %v", err)
-	}
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	t.Cleanup(func() { _ = clientWS.Close() })
-	gated = <-gatedCh
-
-	select {
-	case peer = <-serverCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("websocket test server did not hand over the upgraded connection")
-	}
-	t.Cleanup(func() { _ = peer.Close() })
+	})
 
 	return newWSSession(clientWS, nil).(*session), gated, peer
 }
