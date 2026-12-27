@@ -24,7 +24,9 @@ import (
 	"time"
 )
 
-import log "github.com/AlexStocks/getty/util"
+import (
+	log "github.com/AlexStocks/getty/util"
+)
 
 type udpAdmissionProbe struct {
 	recordingEventListener
