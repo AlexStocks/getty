@@ -21,7 +21,9 @@ import (
 	"math"
 	"strings"
 	"testing"
+)
 
+import (
 	log "github.com/AlexStocks/getty/util"
 )
 
