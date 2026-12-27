@@ -8,6 +8,8 @@ is scheduled and releases the same object. No generation is reopened.
 | --- | --- |
 | Initializing → Opening | Startup registers with `grWG` before calling application configuration. Client admission and Client.Close share the pool lock. No pool lock spans OnOpen. |
 | Opening → Active | Only a successful OnOpen on a live endpoint can activate. A successful OnOpen followed by rejection still gets one OnClose on a tracked goroutine. |
+| Active → Draining | Only normal TCP EOF with pending TaskPool messages. The reader finishes decoding the last bytes first. |
+| Draining → Closing | Last message returns, the deadline expires, or explicit shutdown interrupts the wait. |
 | Initializing / Opening / Active → Closing | Close or a reset request stops ordinary admissions. The first stop also owns timer removal, close hooks and reconnect scheduling. Other callers join the same `sync.Once`. |
 | Closing → Closed | The startup failure path or the read loop owns terminal events and connection detach. OnOpen errors skip OnClose. Registered close hooks are independent of OnClose. |
 | Closed → Resetting | Reset waits for startup and the read loop, registers any remaining transport cleanup, seals registration, then waits for the old generation. |
@@ -30,9 +32,32 @@ is scheduled and releases the same object. No generation is reopened.
   remain when Reset seals the generation. The lock order for detach is session
   then lifecycle. There is no lifecycle-to-session acquisition.
 
-TaskPool admission still occurs when the worker starts. Bounded delivery on TCP
-half-close ([#231](https://github.com/AlexStocks/getty/issues/231)) needs an
-explicit queue completion or cancellation contract. There is no drain wait here.
+## TCP half-close and TaskPool
+
+A peer may finish writing a request and keep reading its reply. Previously the
+reader could observe FIN and invoke OnClose before a queued worker even started
+([#231](https://github.com/AlexStocks/getty/issues/231)). Two counts serve
+different purposes.
+
+- QueueMessage registers before submission. FinishMessage runs after the
+  callback and read accounting. Normal EOF waits for this count to reach zero
+  before OnClose. Only a nonempty drain creates a channel and a timer.
+- TryAcquire pins a worker only once it starts. A pool can silently discard work,
+  so a queue entry must never keep Reset waiting forever. Reset stops admission,
+  interrupts the reader and waits for actual pins before replacing the generation.
+
+SetWaitTime sets the drain limit (default three seconds) as well as socket
+linger. Draining sessions leave the active pool and reject new ticks. They can
+still write replies. Client.Close interrupts draining even after pool removal.
+Session.Close, Reset or timeout abandon queued work. Running callbacks can then
+overlap OnClose, and Reset still waits for them. Never wait inside a callback
+for its own reset result. No ordering among workers is implied. Keep the task
+pool alive until its session producers have stopped.
+
+```sh
+go test -race ./transport/... -run '^TestDrain' -count=20
+go test ./benchmark -run '^$' -bench '^BenchmarkEchoPingPong$/^tcp-pool$/^1K$' -cpu=4 -benchmem
+```
 
 ## Measuring changes
 

@@ -35,6 +35,10 @@ import (
 )
 
 import (
+	gxsync "github.com/dubbogo/gost/sync"
+)
+
+import (
 	getty "github.com/AlexStocks/getty/transport"
 	gettylog "github.com/AlexStocks/getty/util"
 )
@@ -449,6 +453,24 @@ func newBenchEcho(b *testing.B, transport string, codec getty.ReadWriter, compre
 	// Registered before anything can fail, so a dial timeout or an unsupported
 	// transport still tears down whatever was already started instead of leaving
 	// a server and its event loop behind for the rest of the run.
+	var tcpOptions []getty.ServerOption
+	var pooledSessions sync.Map
+	if transport == "tcp-pool" {
+		transport = "tcp"
+		pool := gxsync.NewTaskPool(gxsync.WithTaskPoolTaskPoolSize(1), gxsync.WithTaskPoolTaskQueueNumber(1), gxsync.WithTaskPoolTaskQueueLength(64))
+		b.Cleanup(func() {
+			// Session readers can outlive the listener. Stop producers before
+			// closing the queue used by message and heartbeat submissions.
+			pooledSessions.Range(func(key, _ any) bool {
+				if err := <-key.(getty.AsyncResetter).ResetAsync(); err != nil {
+					b.Error(err)
+				}
+				return true
+			})
+			pool.Close()
+		})
+		tcpOptions = append(tcpOptions, getty.WithServerTaskPool(pool))
+	}
 	b.Cleanup(e.close)
 
 	// udp is one shared server session over a packet conn, so it has no pool and
@@ -459,7 +481,7 @@ func newBenchEcho(b *testing.B, transport string, codec getty.ReadWriter, compre
 
 	switch transport {
 	case "tcp":
-		e.srv = getty.NewTCPServer(getty.WithLocalAddress("127.0.0.1:0"))
+		e.srv = getty.NewTCPServer(append(tcpOptions, getty.WithLocalAddress("127.0.0.1:0"))...)
 	case "ws":
 		e.srv = getty.NewWSServer(
 			getty.WithLocalAddress("127.0.0.1:0"),
@@ -469,6 +491,9 @@ func newBenchEcho(b *testing.B, transport string, codec getty.ReadWriter, compre
 		b.Fatalf("unknown transport %q", transport)
 	}
 	e.srv.RunEventLoop(func(ss getty.Session) error {
+		if len(tcpOptions) > 0 {
+			pooledSessions.Store(ss, struct{}{})
+		}
 		setHandler(ss, codec, echoListener{}, compress)
 		return nil
 	})

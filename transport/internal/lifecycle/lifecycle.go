@@ -22,6 +22,7 @@ package lifecycle
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type State uint32
@@ -31,6 +32,7 @@ const (
 	Initializing
 	Opening
 	Active
+	Draining
 	Closing
 	Closed
 	Resetting
@@ -41,6 +43,10 @@ type Lifecycle struct {
 	state atomic.Uint32
 	mu    sync.Mutex
 	work  sync.WaitGroup
+	// pending includes queued TCP messages. Only running workers pin work:
+	// TaskPool can discard a submission without notifying its caller.
+	pending int
+	drained chan struct{}
 }
 
 func New() *Lifecycle {
@@ -75,8 +81,67 @@ func (l *Lifecycle) BeginClose() bool {
 	if l.Stopped() {
 		return false
 	}
-	l.state.Store(uint32(Closing))
+	l.closeLocked()
 	return true
+}
+
+func (l *Lifecycle) closeLocked() {
+	l.state.Store(uint32(Closing))
+	if l.drained != nil {
+		close(l.drained)
+		l.drained = nil
+	}
+}
+
+// Accepting excludes new messages and heartbeats during a TCP half-close.
+// Previously submitted work can still acquire a pin and write a reply.
+func (l *Lifecycle) Accepting() bool {
+	state := l.State()
+	return state != Detached && state < Draining
+}
+
+func (l *Lifecycle) QueueMessage() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.Accepting() {
+		return false
+	}
+	l.pending++
+	return true
+}
+
+func (l *Lifecycle) FinishMessage() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending--
+	if l.pending == 0 && l.State() == Draining {
+		l.closeLocked()
+	}
+}
+
+// Drain is called once by the TCP reader after decoding the last EOF bytes.
+// Explicit close and reset interrupt the wait. A timeout rejects late workers
+// without removing pins held by callbacks that are already running.
+func (l *Lifecycle) Drain(limit time.Duration, cancel <-chan struct{}) {
+	l.mu.Lock()
+	if l.State() != Active || l.pending == 0 {
+		l.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	l.drained = done
+	l.state.Store(uint32(Draining))
+	l.mu.Unlock()
+
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-cancel:
+		l.BeginClose()
+	case <-timer.C:
+		l.BeginClose()
+	}
 }
 
 // TryAcquire pins this generation. Startup callbacks may already write.

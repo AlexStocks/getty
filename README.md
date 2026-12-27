@@ -303,7 +303,7 @@ func (l *listener) OnClose(s getty.Session) {
 - **`SetMaxMsgLen(int)`**: Set maximum received message length (default 4 KiB); does not limit outgoing websocket messages
 - **`SetMaxWriteMsgLen(int)`**: Set maximum payload length for one outgoing websocket message (0 = unlimited); independent of the receive limit
 - **`SetCronPeriod(int)`**: Set heartbeat detection period (milliseconds)
-- **`SetWaitTime(time.Duration)`**: Set wait timeout
+- **`SetWaitTime(time.Duration)`**: Set socket linger and the TCP TaskPool drain limit (default 3 s). After normal EOF, queued requests can reply before OnClose. Timeout, Close or Reset can interrupt the wait and let OnClose overlap running callbacks. See [lifecycle](doc/lifecycle.md).
 - **`SetReadTimeout(time.Duration)`**: Set read timeout
 - **`SetWriteTimeout(time.Duration)`**: Set write timeout
 
