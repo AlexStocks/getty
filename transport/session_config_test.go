@@ -18,9 +18,12 @@
 package getty
 
 import (
+	"errors"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestMissingSessionConfig(t *testing.T) {
@@ -41,7 +44,7 @@ func TestMissingSessionConfig(t *testing.T) {
 				}
 				return nil
 			}, s)
-			if err == nil || (missing != "both" && !strings.Contains(err.Error(), missing)) {
+			if err == nil || (missing != "both" && !strings.Contains(err.Error(), missing+"=false")) {
 				t.Fatalf("missing %s: %v", missing, err)
 			}
 			waitForReset(t, closed)
@@ -61,5 +64,20 @@ func TestMissingClientConfigConsumesAttempts(t *testing.T) {
 	c.RunEventLoop(func(Session) error { calls.Add(1); return nil })
 	if calls.Load() != 2 || c.sessionNum() != 0 {
 		t.Fatalf("attempts=%d pool=%d", calls.Load(), c.sessionNum())
+	}
+}
+
+func TestMissingUDPConfigStopsEndpoint(t *testing.T) {
+	srv := newServer(UDP_ENDPOINT, WithLocalAddress("127.0.0.1:0"))
+	defer srv.Close()
+	srv.RunEventLoop(func(Session) error { return nil })
+	select {
+	case <-srv.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("UDP endpoint still running")
+	}
+	srv.Close()
+	if _, _, err := srv.PacketConn().ReadFrom(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected closed socket, got %v", err)
 	}
 }
