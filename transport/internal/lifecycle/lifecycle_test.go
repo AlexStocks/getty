@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestTransitions(t *testing.T) {
@@ -100,5 +101,43 @@ func BenchmarkAdmission(b *testing.B) {
 				l.Release()
 			}
 		}
+	})
+}
+
+func TestDrainDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := New()
+		l.BeginOpen()
+		l.Activate()
+		start := time.Now()
+		l.Drain(time.Minute, nil)
+		if time.Since(start) != 0 || !l.QueueMessage() || !l.QueueMessage() {
+			t.Fatal("empty drain waited or blocked queue")
+		}
+		done := make(chan struct{})
+		go func() { l.Drain(time.Second, nil); close(done) }()
+		synctest.Wait()
+		if l.State() != Draining || l.QueueMessage() || !l.TryAcquire() {
+			t.Fatal("wrong admission during drain")
+		}
+		<-done
+		if time.Since(start) != time.Second || l.TryAcquire() {
+			t.Fatal("deadline did not reject late worker")
+		}
+		l.FinishClose()
+		l.Seal()
+		waited := make(chan struct{})
+		go func() { l.Wait(); close(waited) }()
+		synctest.Wait()
+		select {
+		case <-waited:
+			t.Fatal("lost running worker")
+		default:
+		}
+		l.Release()
+		l.FinishMessage()
+		<-waited
+		// A discarded or delayed task does not pin Reset.
+		l.FinishMessage()
 	})
 }
