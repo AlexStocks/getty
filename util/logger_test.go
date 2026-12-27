@@ -155,3 +155,56 @@ func TestIsDebugEnabledPrefersALoggerThatReportsItsOwnLevel(t *testing.T) {
 		t.Fatal("a logger reporting debug disabled was ignored")
 	}
 }
+
+// Exercise both configuration writers. Keep the test serial and restore the
+// previous logger only after both writers have returned.
+func TestConcurrentLoggerConfiguration(t *testing.T) {
+	previous, level := GetLogger(), GetLoggerLevel()
+	caller, development := zapLoggerConfig.DisableCaller, zapLoggerConfig.Development
+	t.Cleanup(func() {
+		zapLoggerConfig.DisableCaller, zapLoggerConfig.Development = caller, development
+		if err := SetLoggerLevel(level); err != nil {
+			t.Error(err)
+		}
+		SetLogger(previous)
+	})
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, set := range []func() error{SetLoggerCallerDisable, func() error { return SetLoggerLevel(LoggerLevelError) }} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 128 {
+				if err := set(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if !zapLoggerConfig.DisableCaller || zapLoggerConfig.Development || GetLoggerLevel() != LoggerLevelError || IsDebugEnabled() {
+		t.Fatal("lost caller or level configuration")
+	}
+}
+
+func BenchmarkLoggerDebugEnabled(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = IsDebugEnabled()
+	}
+}
+
+func BenchmarkLoggerSetLevel(b *testing.B) {
+	level := GetLoggerLevel()
+	previous := GetLogger()
+	b.Cleanup(func() { SetLogger(previous) })
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := SetLoggerLevel(level); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
