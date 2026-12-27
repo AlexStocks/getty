@@ -277,6 +277,21 @@ func (s *session) handleTCPPackage() error {
 	return perrors.WithStack(err)
 }
 
+// Empty datagrams are already ignored by both old and new readers. They
+// cannot trigger another acknowledgement or consume an application opcode.
+// This best-effort control write must not wait behind a user encoder or
+// inherit its temporary deadline. A lost ack falls back to the old timeout.
+func (s *session) ackUDPProbe(conn *gettyUDPConn, addr *net.UDPAddr) {
+	if !s.packetLock.TryRLock() {
+		return
+	}
+	defer s.packetLock.RUnlock()
+	if err := conn.refreshWriteDeadline(); err != nil {
+		return
+	}
+	_, _ = conn.conn.WriteToUDP(nil, addr)
+}
+
 // get package from udp packet
 func (s *session) handleUDPPackage() error {
 	var (
@@ -303,7 +318,9 @@ func (s *session) handleUDPPackage() error {
 		s.lock.RLock()
 		maxMsgLen := s.maxMsgLen
 		s.lock.RUnlock()
-		if readBufferSize := udpReadBufferSize(maxMsgLen); len(buf) != readBufferSize {
+		// Keep a full probe plus one byte even for very small limits. A
+		// truncated prefix must never be mistaken for an exact control packet.
+		if readBufferSize := max(udpReadBufferSize(maxMsgLen), len(connectPingPackage)+1); len(buf) != readBufferSize {
 			if bufp != nil {
 				gxbytes.ReleaseBytes(bufp)
 			}
@@ -334,7 +351,9 @@ func (s *session) handleUDPPackage() error {
 		}
 
 		if bufLen == len(connectPingPackage) && bytes.Equal(connectPingPackage, buf[:bufLen]) {
-			log.Infof("got %s connectPingPackage", addr)
+			if conn.peer == "" {
+				s.ackUDPProbe(conn, addr)
+			}
 			continue
 		}
 
