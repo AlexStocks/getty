@@ -129,13 +129,8 @@ func BenchmarkSessionWriteParallel(b *testing.B) {
 // conn.Send([][]byte) under one packetLock read lock, so the whole array is
 // written before any other writer can interleave.
 //
-// The batch is rebuilt from one backing array on every iteration on purpose:
-// WriteBytesArray hands the caller's slice to net.Buffers, whose WriteTo
-// consumes it ("the buffers are consumed as they are written"), truncating the
-// caller's own []byte headers in place. A caller that reuses a batch therefore
-// writes zero bytes from the second call on, with a nil error. Re-slicing keeps
-// this benchmark measuring getty instead of that footgun, without copying any
-// payload.
+// Getty copies the slice headers before net.Buffers consumes them. Reuse
+// the same batch so the timed region measures only the public write call.
 func BenchmarkSessionWriteBytesArray(b *testing.B) {
 	const pkgSize = 1 << 10
 	for _, n := range []int{1, 4, 16} {
@@ -144,18 +139,21 @@ func BenchmarkSessionWriteBytesArray(b *testing.B) {
 			ss := newWriteSession(b, nopCodec{}, getty.CompressNone)
 			backing := benchPayload(n * pkgSize)
 			pkgs := make([][]byte, n)
+			latency := newLatencyRecorder(b.N)
 			b.SetBytes(int64(n * pkgSize))
 			b.ReportAllocs()
+			for j := range pkgs {
+				pkgs[j] = backing[j*pkgSize : (j+1)*pkgSize]
+			}
 			b.StartTimer()
-
 			for i := 0; i < b.N; i++ {
-				for j := range pkgs {
-					pkgs[j] = backing[j*pkgSize : (j+1)*pkgSize]
-				}
+				start := time.Now()
 				if _, err := ss.WriteBytesArray(pkgs...); err != nil {
 					b.Fatal(err)
 				}
+				latency.record(time.Since(start))
 			}
+			latency.report(b)
 		})
 	}
 }
