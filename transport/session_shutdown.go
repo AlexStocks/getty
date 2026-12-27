@@ -42,6 +42,11 @@ func (s *session) shutdown(err error) {
 	grNum := s.grNum.Add(-1)
 	log.Infof("%s, [session.shutdown] gr will exit now, left gr num %d", s.sessionToken(), grNum)
 	s.stop()
+	if conn := s.gettyConn(); conn != nil {
+		if streamErr := conn.streamErr.Load(); streamErr != nil {
+			err = streamErr
+		}
+	}
 	if err != nil {
 		log.Errorf("%s, [session.shutdown] error:%+v", s.sessionToken(), perrors.WithStack(err))
 		if listener := s.listenerSnapshot(); listener != nil {

@@ -208,7 +208,9 @@ func (s *session) handleTCPPackage() error {
 					}
 					break
 				}
-				log.Errorf("%s, [session.conn.read] = error:%+v", s.sessionToken(), perrors.WithStack(err))
+				if conn.streamErr.Load() == nil {
+					log.Errorf("%s, [session.conn.read] = error:%+v", s.sessionToken(), perrors.WithStack(err))
+				}
 				exit = true
 			}
 			break
@@ -416,8 +418,10 @@ func (s *session) handleWSPackage() error {
 			continue
 		}
 		if err != nil {
-			log.Warnf("%s, [session.handleWSPackage] = error:%+v",
-				s.sessionToken(), perrors.WithStack(err))
+			if conn.streamErr.Load() == nil {
+				log.Warnf("%s, [session.handleWSPackage] = error:%+v",
+					s.sessionToken(), perrors.WithStack(err))
+			}
 			return perrors.WithStack(err)
 		}
 		if s.lifecycle.Stopped() {

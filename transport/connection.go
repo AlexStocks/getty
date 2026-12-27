@@ -145,6 +145,7 @@ type gettyConn struct {
 	peer          string           // peer address
 	configMu      sync.Mutex       // guards ss and UDP compression configuration only
 	ss            Session
+	streamErr     uatomic.Error
 }
 
 func (c *gettyConn) ID() uint32 {
@@ -194,6 +195,16 @@ func (c *gettyConn) relatedSession() Session {
 	ss := c.ss
 	c.configMu.Unlock()
 	return ss
+}
+
+func (c *gettyConn) abortStream(conn net.Conn, err error) {
+	first := c.streamErr.CompareAndSwap(nil, err)
+	if ss := c.relatedSession(); ss != nil {
+		ss.Close()
+	}
+	if first {
+		closeTransport(conn)
+	}
 }
 
 // SetReadTimeout Pls do not set read deadline for websocket connection. AlexStocks 20180310
@@ -247,7 +258,7 @@ type gettyTCPConn struct {
 	writer        io.Writer
 	conn          net.Conn // immutable after construction, closed via closeOnce
 	closeOnce     sync.Once
-	// rawWriteMu serializes uncompressed writes that lack the TCP vector-write lock.
+	// rawWriteMu keeps the next write behind the previous write's error handling.
 	rawWriteMu sync.Mutex
 	// codecBroken is set once a codec read/write failed in the middle of the
 	// stream. Written by the read goroutine and read by writer goroutines, so
@@ -762,13 +773,9 @@ func (t *gettyTCPConn) codecIOError(err error) error {
 	}
 
 	t.codecBroken.Store(true)
-	conn := t.conn
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		// 损坏的流直接关闭底层连接，避免 TLS Close 再次阻塞在告警写入上。
-		conn = tlsConn.NetConn()
-	}
-	_ = conn.Close()
-	return perrors.Wrapf(ErrCodecStreamBroken, "codec stream stalled: %v", err)
+	err = perrors.Wrapf(ErrCodecStreamBroken, "codec stream stalled: %v", err)
+	t.abortStream(t.conn, err)
+	return err
 }
 
 // codecReadError is codecIOError for the read path, where a timeout raised while
@@ -876,9 +883,10 @@ func writeRawBatch(w io.Writer, scratch *[][]byte, batch [][]byte) (int64, error
 // Keep batches and invalid inputs on the public Send path so validation
 // still follows stream setup and deadline handling.
 type tcpWrite struct {
-	data   []byte
-	single bool
-	other  any
+	data         []byte
+	single       bool
+	continuation bool
+	other        any
 }
 
 // Send writes a single payload or a batch to the TCP connection.
@@ -895,12 +903,16 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 	}
 
 	writer, codecEnabled := t.beginSend()
-	n, attempted, err := t.writePackage(pkg, writer, codecEnabled)
-	if !attempted {
-		if err == nil {
-			return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg.other)
+	if !codecEnabled {
+		t.rawWriteMu.Lock()
+		defer t.rawWriteMu.Unlock()
+		if t.streamErr.Load() != nil {
+			return 0, ErrSessionClosed
 		}
-		return 0, perrors.WithStack(err)
+	}
+	n, attempted, err := t.writePackage(pkg, writer, codecEnabled)
+	if !attempted && err == nil {
+		return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg.other)
 	}
 	if err == nil {
 		size, packets := len(pkg.data), 1
@@ -910,6 +922,12 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 		t.writeBytes.Add(uint64(size))
 		if countPkg {
 			t.writePkgNum.Add(uint64(packets))
+		}
+	} else if !codecEnabled {
+		partial := pkg.continuation || n > 0
+		_, isTLS := t.conn.(*tls.Conn)
+		if partial || (attempted && (isTLS || isTimeoutError(err))) {
+			t.abortStream(t.conn, err)
 		}
 	}
 	if log.IsDebugEnabled() {
@@ -924,17 +942,10 @@ func supportsTCPVectorWrite(conn net.Conn) bool {
 	return tcpHasVectorWrite && directTCP
 }
 
-// writePackage keeps the deadline and the entire write in the same critical
-// section on raw fallback connections. attempted distinguishes a write result
-// from a deadline failure or an unsupported package type.
+// writePackage distinguishes an attempted write from a deadline failure or
+// an unsupported package type.
 func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled bool) (n int, attempted bool, err error) {
 	if !codecEnabled {
-		// Where net serializes Write and vector writes, direct TCP already
-		// has batch protection. Serialize the per-buffer fallback here.
-		if !supportsTCPVectorWrite(t.conn) {
-			t.rawWriteMu.Lock()
-			defer t.rawWriteMu.Unlock()
-		}
 		// A codec stream manages its deadlines in codecPollingWriter.
 		if timeout := t.WriteTimeout(); timeout > 0 {
 			now := time.Now()
@@ -950,7 +961,7 @@ func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled
 		return n, true, err
 	}
 	if p, ok := pkg.other.([][]byte); ok {
-		if !codecEnabled {
+		if !codecEnabled && supportsTCPVectorWrite(t.conn) {
 			// net.Buffers consumes slice headers. Give it a pooled copy so the
 			// caller can reuse the batch without copying the payloads.
 			scratch := buffersScratchPool.Get().(*[][]byte)
@@ -959,17 +970,17 @@ func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled
 			return int(n), true, err
 		}
 		// All data on a codec stream must go through its writer (#102).
-		if bw, ok := writer.(buffersWriter); ok {
+		if bw, ok := writer.(buffersWriter); codecEnabled && ok {
 			n, err := bw.WriteBuffers(p)
 			return int(n), true, err
 		}
 		var total int
 		for _, b := range p {
 			n, err := writer.Write(b)
+			total += n
 			if err != nil {
 				return total, true, err
 			}
-			total += n
 		}
 		return total, true, nil
 	}
@@ -1344,10 +1355,16 @@ var wsCloseMessage = websocket.FormatCloseMessage(websocket.CloseNormalClosure, 
 
 // CloseConn serializes the close frame with other writers, then closes the transport.
 func (w *gettyWSConn) CloseConn(waitSec int) {
+	conn := w.conn.UnderlyingConn()
+	if w.server != nil {
+		defer w.server.forgetWSConn(conn)
+	}
+	if w.streamErr.Load() != nil {
+		return
+	}
 	if err := w.threadSafeWriteMessage(websocket.CloseMessage, wsCloseMessage); err != nil {
 		log.Warnf("failed to send close message: %+v", err)
 	}
-	conn := w.conn.UnderlyingConn()
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		_ = tcpConn.SetLinger(waitSec)
 	} else if wsConn, ok := conn.(*tls.Conn); ok {
@@ -1355,9 +1372,6 @@ func (w *gettyWSConn) CloseConn(waitSec int) {
 	}
 	if err := w.conn.Close(); err != nil {
 		log.Warnf("failed to close websocket conn: %+v", err)
-	}
-	if w.server != nil {
-		w.server.forgetWSConn(conn)
 	}
 }
 
@@ -1370,17 +1384,19 @@ func (w *gettyWSConn) writeCloseFrame(deadline time.Time) {
 
 // threadSafeWriteMessage holds writeLock across the deadline update and message
 // write because Gorilla requires both operations to have a single writer.
-func (w *gettyWSConn) threadSafeWriteMessage(messageType int, data []byte) error {
+func (w *gettyWSConn) threadSafeWriteMessage(messageType int, data []byte) (err error) {
 	w.writeLock.Lock()
-	defer w.writeLock.Unlock()
+	defer func() {
+		w.writeLock.Unlock()
+		if err != nil && messageType != websocket.CloseMessage && !errors.Is(err, websocket.ErrCloseSent) {
+			w.abortStream(w.conn.UnderlyingConn(), err)
+		}
+	}()
 	w.streamStarted.Store(true)
 	if err := w.updateWriteDeadline(messageType); err != nil {
 		log.Warnf("failed to update write deadline: %+v", err)
 	}
-	if err := w.conn.WriteMessage(messageType, data); err != nil {
-		return err
-	}
-	return nil
+	return w.conn.WriteMessage(messageType, data)
 }
 
 // threadSafeReadMessage serializes message reads and bounds decompressed output.

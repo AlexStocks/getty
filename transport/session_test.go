@@ -828,6 +828,9 @@ func TestSetMethodsAfterGCDoNotPanic(t *testing.T) {
 	if ss.Connection != nil {
 		t.Fatal("gc did not clear the session connection")
 	}
+	if n, err := ss.Send([]byte("detached")); n != 0 || !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("Send after gc = (%d, %v), want (0, ErrSessionClosed)", n, err)
+	}
 
 	ss.SetReadTimeout(time.Second)
 	ss.SetWriteTimeout(time.Second)
@@ -1345,6 +1348,20 @@ func (*prefixThenFailNetConn) SetDeadline(time.Time) error      { return nil }
 func (*prefixThenFailNetConn) SetReadDeadline(time.Time) error  { return nil }
 func (*prefixThenFailNetConn) SetWriteDeadline(time.Time) error { return nil }
 
+func TestTCPPartialWriteConcurrentSetSession(t *testing.T) {
+	ss := newTCPSession(&prefixThenFailNetConn{prefix: 1}, nil)
+	var wg sync.WaitGroup
+	wg.Go(func() { ss.SetSession(ss) })
+	n, err := ss.WriteBytes([]byte("hello"))
+	wg.Wait()
+	if n != 1 || !errors.Is(err, errTestPartialWrite) {
+		t.Fatalf("WriteBytes = (%d, %v), want (1, errTestPartialWrite)", n, err)
+	}
+	if !ss.IsClosed() {
+		t.Fatal("session still open after partial write")
+	}
+}
+
 // Regression test for #130 item 4: a batch that fails part-way was reported as 0
 // bytes written even though writev had already put a prefix on the wire. A
 // caller treating 0 as "nothing sent" resends that prefix and desynchronizes
@@ -1447,6 +1464,12 @@ func TestWriteBytesReportsPartialTCPWrite(t *testing.T) {
 				var netErr net.Error
 				if !errors.As(err, &netErr) || !netErr.Timeout() {
 					t.Fatalf("WriteBytes error=%v, want timeout", err)
+				}
+				if !ss.IsClosed() {
+					t.Fatal("session still open after write timeout")
+				}
+				if n, err := ss.Send([]byte("next")); n != 0 || !errors.Is(err, ErrSessionClosed) {
+					t.Fatalf("Send after timeout = (%d, %v), want (0, ErrSessionClosed)", n, err)
 				}
 			} else if err != nil {
 				t.Fatalf("successful write returned %v", err)
@@ -1596,6 +1619,42 @@ func newGatedWSPair(t *testing.T) (ss *session, gated *gatedWriteConn, peer *web
 	})
 
 	return newWSSession(clientWS, nil).(*session), gated, peer
+}
+
+func TestWSWriteTimeoutClosesSession(t *testing.T) {
+	ss, gated, _ := newGatedWSPair(t)
+	listener := &readerLengthEventListener{}
+	ss.SetEventListener(listener)
+	ss.SetPkgHandler(wholeBufferReadWriter{})
+	ss.SetReadTimeout(time.Hour)
+	if err := ss.run(); err != nil {
+		t.Fatal(err)
+	}
+	gated.arm()
+	result := make(chan error, 1)
+	go func() {
+		_, err := ss.WriteBytesArray([]byte("first"), []byte("next"))
+		result <- err
+	}()
+	gated.waitEntered(t)
+	err := gated.SetWriteDeadline(time.Now().Add(-time.Second))
+	gated.releaseFirst()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitBatchTest(t, result); !isTimeoutError(err) {
+		t.Fatalf("WriteBytesArray error = %v, want timeout", err)
+	}
+	if !ss.IsClosed() {
+		t.Fatal("session still open after WebSocket write timeout")
+	}
+	waitSessionGoroutines(t, ss)
+	if len(listener.errors) != 1 || !isTimeoutError(listener.errors[0]) {
+		t.Fatalf("OnError calls = %v, want one write timeout", listener.errors)
+	}
+	if n, err := ss.Send([]byte("next")); n != 0 || !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("Send after shutdown = (%d, %v), want (0, ErrSessionClosed)", n, err)
+	}
 }
 
 // Regression test for the ws batch lock: WriteBytesArray sends one message per
