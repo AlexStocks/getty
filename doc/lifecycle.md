@@ -32,6 +32,21 @@ is scheduled and releases the same object. No generation is reopened.
   remain when Reset seals the generation. The lock order for detach is session
   then lifecycle. There is no lifecycle-to-session acquisition.
 
+## Client reconnect ownership
+
+A successful dial creates a candidate. OnOpen can still reject it. The
+current reconnect pass owns the attempt until registerCandidate observes
+an active session and transfers ownership under the client and session
+locks. Before this point a close consumes the current attempt without
+scheduling another pass. After admission the normal disconnect path
+replenishes the pool, including when the peer closes immediately.
+
+The distinction matters for [#193](https://github.com/AlexStocks/getty/issues/193).
+Requeueing a failed OnOpen inside stop used to give the last failure a new
+attempt budget. Independent disconnects can still signal the same worker.
+A candidate already draining on peer EOF stays out of the pool and retains
+its pending deliveries.
+
 ## TCP half-close and TaskPool
 
 A peer may finish writing a request and keep reading its reply. Previously the
