@@ -342,7 +342,8 @@ func (s *session) closedLocked() bool {
 
 // SetMaxMsgLen sets the maximum package length accepted by the receive side and
 // passed to (EventListener)OnMessage. It does not limit outgoing websocket
-// messages; use SetMaxWriteMsgLen for that.
+// messages; use SetMaxWriteMsgLen for that. WebSocket reads use the limit
+// captured at the start of each read. Updates do not interrupt an ongoing read.
 func (s *session) SetMaxMsgLen(length int) {
 	s.lock.Lock()
 	defer s.lock.Unlock()

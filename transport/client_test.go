@@ -1657,8 +1657,7 @@ func (l *wsEchoMsgListener) OnMessage(_ Session, pkg any) {
 }
 
 // TestWSClientReadLimitFollowsSetMaxMsgLen pins that a websocket client actually
-// gets the maxMsgLen its NewSessionCallback asks for. gorilla's read limit can
-// only change before the first read, and the client used to set it while
+// gets the maxMsgLen its NewSessionCallback asks for. The client used to set the wire limit while
 // dialing - before the callback ran - so it stayed at the 4KB default and any
 // larger message was rejected with "read limit exceeded".
 func TestWSClientReadLimitFollowsSetMaxMsgLen(t *testing.T) {
