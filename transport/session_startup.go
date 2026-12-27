@@ -48,10 +48,10 @@ func (s *session) admitStartup(transition func() bool) bool {
 	if c, ok := s.endPoint.(*client); ok {
 		c.Lock()
 		defer c.Unlock()
-		if c.IsClosed() {
-			s.lifecycle.BeginClose()
-			return false
-		}
+	}
+	if s.endPoint != nil && s.endPoint.IsClosed() {
+		s.lifecycle.BeginClose()
+		return false
 	}
 	return transition()
 }

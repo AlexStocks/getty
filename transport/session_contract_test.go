@@ -154,7 +154,7 @@ func TestCloseAdmissionPrecedesDone(t *testing.T) {
 }
 
 func TestResetDuringOpenSkipsActivation(t *testing.T) {
-	c := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"))
+	c := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"), WithConnectionNumber(1))
 	defer c.Close()
 	raw := &eofDataNetConn{}
 	s := newTCPSession(raw, c).(*session)
@@ -170,5 +170,28 @@ func TestResetDuringOpenSkipsActivation(t *testing.T) {
 	waitForReset(t, reset)
 	if raw.reads != 0 {
 		t.Fatal("read loop started after reset request")
+	}
+}
+
+type closeEndpointOnOpen struct{ countingEventListener }
+
+func (l *closeEndpointOnOpen) OnOpen(s Session) error { s.EndPoint().Close(); return nil }
+
+func TestWSServerCloseDuringOpenSkipsActivation(t *testing.T) {
+	ws, _ := newWSTestConnPair(t)
+	srv := newServer(WS_SERVER, WithWebsocketServerPath("/ws"))
+	s := newWSSession(ws, srv).(*session)
+	listener := &closeEndpointOnOpen{}
+	wheel := &stubTimerWheel{refuse: -1, err: errors.New("unexpected heartbeat")}
+	s.timerWheel = wheel
+	s.SetEventListener(listener)
+	s.SetWriter(timeoutTestWriter{})
+	if err := s.run(); err != nil {
+		t.Fatal(err)
+	}
+	s.grWG.Wait()
+	s.lifecycle.Wait()
+	if wheel.attempts.Load() != 0 || listener.closes.Load() != 1 {
+		t.Fatalf("heartbeat attempts=%d closes=%d", wheel.attempts.Load(), listener.closes.Load())
 	}
 }
