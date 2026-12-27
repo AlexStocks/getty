@@ -37,7 +37,7 @@ import (
 // BenchmarkEchoPingPong is one request in flight at a time: ns/op is the full
 // round trip (client codec -> conn -> server codec -> echo -> client codec).
 func BenchmarkEchoPingPong(b *testing.B) {
-	for _, transport := range []string{"tcp", "ws"} {
+	for _, transport := range []string{"tcp", "tcp-pool", "ws"} {
 		for _, size := range echoSizes(transport) {
 			b.Run(transport+"/"+sizeName(size), func(b *testing.B) {
 				b.StopTimer()
