@@ -142,6 +142,7 @@ type gettyConn struct {
 	wLastDeadline uatomic.Int64    // last network write time, unix nanoseconds
 	local         string           // local address
 	peer          string           // peer address
+	configMu      sync.Mutex       // guards ss and UDP compression configuration only
 	ss            Session
 }
 
@@ -180,7 +181,18 @@ func (c *gettyConn) ReadTimeout() time.Duration {
 }
 
 func (c *gettyConn) SetSession(ss Session) {
+	c.configMu.Lock()
 	c.ss = ss
+	c.configMu.Unlock()
+}
+
+// Snapshot the interface before calling back into Session. SetSession may
+// itself be called under the session lock.
+func (c *gettyConn) relatedSession() Session {
+	c.configMu.Lock()
+	ss := c.ss
+	c.configMu.Unlock()
+	return ss
 }
 
 // SetReadTimeout Pls do not set read deadline for websocket connection. AlexStocks 20180310
@@ -770,7 +782,7 @@ func (t *gettyTCPConn) codecReadError(err error) error {
 func (t *gettyTCPConn) sessionClosing() bool {
 	// t.ss is set by newSession before any IO goroutine starts; it is nil only
 	// for a connection used without a session (unit tests).
-	ss := t.ss
+	ss := t.relatedSession()
 	return ss != nil && ss.IsClosed()
 }
 
@@ -1033,7 +1045,9 @@ func (u *gettyUDPConn) SetCompressType(c CompressType) {
 		if c != CompressNone {
 			log.Warnf("UDP connection{local:%s, peer:%s} does not support compression, SetCompressType(%d) has no effect on the wire", u.local, u.peer, c)
 		}
+		u.configMu.Lock()
 		u.compress = c
+		u.configMu.Unlock()
 
 	default:
 		panic(fmt.Sprintf("illegal comparess type %d", c))
@@ -1081,7 +1095,7 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 	if buf, ok = ctx.Pkg.([]byte); !ok {
 		return 0, perrors.Errorf("illegal @udpCtx.Pkg{%#v} type", udpCtx)
 	}
-	if u.ss.EndPoint().EndPointType() == UDP_ENDPOINT {
+	if u.relatedSession().EndPoint().EndPointType() == UDP_ENDPOINT {
 		peerAddr = ctx.PeerAddr
 		if peerAddr == nil {
 			return 0, ErrNullPeerAddr
