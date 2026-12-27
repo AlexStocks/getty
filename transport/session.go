@@ -666,18 +666,11 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 		return totalSize, nil
 	}
 
-	chunkedTCP := false
-	var tcpConn *gettyTCPConn
-	if leftPackageSize > maxPacketLen {
-		if tc, ok := conn.(*gettyTCPConn); ok {
-			tcpConn = tc
-			chunkedTCP = true
-		}
-	}
-
+	tcpConn, _ := conn.(*gettyTCPConn)
+	chunkedTCP := tcpConn != nil && leftPackageSize > maxPacketLen
 	sendChunk := func(chunk []byte) (int, error) {
-		if chunkedTCP {
-			return tcpConn.send(chunk, false)
+		if tcpConn != nil {
+			return tcpConn.send(tcpWrite{data: chunk, single: true}, !chunkedTCP)
 		}
 		return conn.Send(chunk)
 	}

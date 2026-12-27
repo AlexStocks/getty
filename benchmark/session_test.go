@@ -43,15 +43,19 @@ func BenchmarkSessionWriteBytes(b *testing.B) {
 			b.StopTimer()
 			ss := newWriteSession(b, nopCodec{}, getty.CompressNone)
 			payload := benchPayload(size)
+			latency := newLatencyRecorder(b.N)
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			b.StartTimer()
 
 			for i := 0; i < b.N; i++ {
-				if _, err := ss.WriteBytes(payload); err != nil {
-					b.Fatal(err)
+				start := time.Now()
+				if n, err := ss.WriteBytes(payload); err != nil || n != len(payload) {
+					b.Fatal(n, err)
 				}
+				latency.record(time.Since(start))
 			}
+			latency.report(b)
 		})
 	}
 }
