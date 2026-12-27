@@ -22,6 +22,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestClientCandidateLifecycle(t *testing.T) {
@@ -107,5 +108,26 @@ func TestAttributePanicUnlocks(t *testing.T) {
 			t.Fatal("attribute panic leaked session lock")
 		}
 		s.lock.Unlock()
+	}
+}
+
+func TestStoppedPingCannotStartCron(t *testing.T) {
+	s, gate, _ := newGatedWSPair(t)
+	s.endPoint = newServer(WS_SERVER, WithWebsocketServerPath("/ws"))
+	called := false
+	s.SetEventListener(&resetContractListener{target: "cron", hook: func(Session) { called = true }})
+	gate.arm()
+	release := sync.OnceFunc(gate.releaseFirst)
+	defer release()
+	if err := heartbeat(0, time.Time{}, &heartbeatContext{session: s, lifecycle: s.lifecycle}); err != nil {
+		t.Fatal(err)
+	}
+	gate.waitEntered(t)
+	s.grNum.Add(1)
+	s.shutdown(nil)
+	release()
+	s.lifecycle.Wait()
+	if called {
+		t.Fatal("started OnCron after shutdown")
 	}
 }

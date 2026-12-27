@@ -1002,39 +1002,6 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	}
 	ss := ctx.session
 
-	run := func() {
-		if ctx.lifecycle.Stopped() {
-			return
-		}
-		ss.lock.RLock()
-		conn := ss.Connection
-		listener := ss.listener
-		ss.lock.RUnlock()
-		if conn == nil || listener == nil {
-			return
-		}
-
-		wsConn, wsFlag := conn.(*gettyWSConn)
-		if wsFlag {
-			err := wsConn.writePing()
-			if err != nil {
-				log.Warnf("wsConn.writePing() = error:%+v", perrors.WithStack(err))
-			}
-		}
-
-		if ss.invokeEventCallback("OnCron", func() { listener.OnCron(ss) }) {
-			// A faulty cron closes only its session, on both the timer-wheel
-			// and task-pool paths. Do not wait for this lifecycle task or
-			// detach resources that the read loop still owns. Close the raw
-			// transport to unblock reads regardless of their configured timeout;
-			// handlePackage will deliver shutdown events and perform gc.
-			ss.Close()
-			if rawConn := netConnOf(conn); rawConn != nil {
-				_ = rawConn.Close()
-			}
-		}
-	}
-
 	ss.lock.RLock()
 	endPoint := ss.endPoint
 	ss.lock.RUnlock()
@@ -1047,7 +1014,7 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 				return
 			}
 			defer ctx.lifecycle.Release()
-			run()
+			ctx.run()
 		})
 		return nil
 	}
@@ -1065,9 +1032,48 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	go func() {
 		defer ctx.lifecycle.Release()
 		defer ctx.running.Store(false)
-		run()
+		ctx.run()
 	}()
 	return nil
+}
+
+func (ctx *heartbeatContext) run() {
+	ss := ctx.session
+	if ctx.lifecycle.Stopped() {
+		return
+	}
+	ss.lock.RLock()
+	conn := ss.Connection
+	listener := ss.listener
+	ss.lock.RUnlock()
+	if conn == nil || listener == nil {
+		return
+	}
+
+	wsConn, wsFlag := conn.(*gettyWSConn)
+	if wsFlag {
+		err := wsConn.writePing()
+		if err != nil {
+			log.Warnf("wsConn.writePing() = error:%+v", perrors.WithStack(err))
+		}
+	}
+
+	// A WS ping can block behind a writer across the entire shutdown.
+	// Recheck the captured generation before admitting the cron callback.
+	if ctx.lifecycle.Stopped() {
+		return
+	}
+	if ss.invokeEventCallback("OnCron", func() { listener.OnCron(ss) }) {
+		// A faulty cron closes only its session, on both the timer-wheel
+		// and task-pool paths. Do not wait for this lifecycle task or
+		// detach resources that the read loop still owns. Close the raw
+		// transport to unblock reads regardless of their configured timeout;
+		// handlePackage will deliver shutdown events and perform gc.
+		ss.Close()
+		if rawConn := netConnOf(conn); rawConn != nil {
+			_ = rawConn.Close()
+		}
+	}
 }
 
 // callOnOpen invokes the event listener's OnOpen and turns a panic from the user
@@ -1250,33 +1256,28 @@ func (s *session) addTask(pkg any) {
 	endPoint := s.endPoint
 	s.lock.RUnlock()
 
-	f := func() {
-		if lifecycle == nil || !lifecycle.TryAcquire() {
-			return
-		}
-		defer lifecycle.Release()
-
-		// If the session is closed, there is no need to perform CPU-intensive operations.
-		if s.IsClosed() {
-			log.Errorf("%s Session is closed", s.sessionToken())
-			return
-		}
-		s.lock.RLock()
-		listener := s.listener
-		s.lock.RUnlock()
-		if listener == nil {
-			return
-		}
-		s.invokeCallback(func() { listener.OnMessage(s, pkg) })
-		s.IncReadPkgNum()
-	}
 	if endPoint != nil {
-		if taskPool := endPoint.GetTaskPool(); taskPool != nil {
-			taskPool.AddTaskAlways(f)
+		if pool := endPoint.GetTaskPool(); pool != nil {
+			pool.AddTaskAlways(func() { s.dispatch(lifecycle, pkg) })
 			return
 		}
 	}
-	f()
+	s.dispatch(lifecycle, pkg)
+}
+
+// dispatch always uses the generation captured at submission. Only pooled
+// work needs a closure. Listener replacement remains visible until delivery.
+func (s *session) dispatch(generation *lc.Lifecycle, pkg any) {
+	if generation == nil || !generation.TryAcquire() {
+		return
+	}
+	defer generation.Release()
+	listener := s.listenerSnapshot()
+	if listener == nil {
+		return
+	}
+	s.invokeCallback(func() { listener.OnMessage(s, pkg) })
+	s.IncReadPkgNum()
 }
 
 // shutdown ends a session goroutine counted in grNum: it stops the session,
@@ -1623,28 +1624,30 @@ func (s *session) stop() {
 		s.closeCallbackMutex.RLock()
 		closeCallbacks := s.closeCallback
 		s.closeCallbackMutex.RUnlock()
-		if generation != nil {
-			generation.AddCleanup()
-		}
-
-		go func(sessionToken string, closeCallbacks callbacks, lifecycle *lc.Lifecycle) {
-			if lifecycle != nil {
-				defer lifecycle.Release()
+		if closeCallbacks.Len() != 0 {
+			if generation != nil {
+				generation.AddCleanup()
 			}
-			defer func() {
-				if r := recover(); r != nil {
-					const size = 64 << 10
-					rBuf := make([]byte, size)
-					rBuf = rBuf[:runtime.Stack(rBuf, false)]
-					err := perrors.WithStack(fmt.Errorf("[session.closeCallbacks] panic session %s: err=%v\n%s",
-						sessionToken, r, rBuf))
-					log.Error(err)
+
+			go func(sessionToken string, closeCallbacks callbacks, lifecycle *lc.Lifecycle) {
+				if lifecycle != nil {
+					defer lifecycle.Release()
 				}
-			}()
+				defer func() {
+					if r := recover(); r != nil {
+						const size = 64 << 10
+						rBuf := make([]byte, size)
+						rBuf = rBuf[:runtime.Stack(rBuf, false)]
+						err := perrors.WithStack(fmt.Errorf("[session.closeCallbacks] panic session %s: err=%v\n%s",
+							sessionToken, r, rBuf))
+						log.Error(err)
+					}
+				}()
 
-			s.invokeCallback(closeCallbacks.Invoke)
-		}(s.sessionToken(), closeCallbacks, generation)
+				s.invokeCallback(closeCallbacks.Invoke)
+			}(s.sessionToken(), closeCallbacks, generation)
 
+		}
 		clt, cltFound := s.GetAttribute(sessionClientKey).(*client)
 		ignoreReconnect, flagFound := s.GetAttribute(ignoreReconnectKey).(bool)
 		if cltFound && flagFound && !ignoreReconnect {
@@ -1724,14 +1727,15 @@ func (s *session) gc() {
 		}
 	}
 
+	if conn == nil {
+		return
+	}
 	go func(conn Connection, wait time.Duration, lifecycle *lc.Lifecycle) {
-		if conn != nil && lifecycle != nil {
+		if lifecycle != nil {
 			defer lifecycle.Release()
 		}
-		if conn != nil {
-			// A zero linger resets the TCP socket used by TCP and WS sessions.
-			conn.CloseConn(lingerSeconds(wait))
-		}
+		// A zero linger resets the TCP socket used by TCP and WS sessions.
+		conn.CloseConn(lingerSeconds(wait))
 	}(conn, wait, lifecycle)
 }
 

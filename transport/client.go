@@ -572,11 +572,11 @@ func (c *client) waitReconnect() bool {
 // (single-flight). After the client is closed the returned channel closes
 // immediately and no loop is started.
 func (c *client) runReconnect() <-chan struct{} {
-	done := make(chan struct{})
 	c.Lock()
 	select {
 	case <-c.done:
 		c.Unlock()
+		done := make(chan struct{})
 		close(done)
 		return done
 	default:
@@ -584,11 +584,12 @@ func (c *client) runReconnect() <-chan struct{} {
 
 	if c.reconnectDone != nil {
 		c.reconnectPending = true
-		done = c.reconnectDone
+		done := c.reconnectDone
 		c.Unlock()
 		return done
 	}
 
+	done := make(chan struct{})
 	c.reconnectDone = done
 	c.reconnectPending = true
 	c.Unlock()
