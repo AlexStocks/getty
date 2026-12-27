@@ -21,6 +21,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	log "github.com/AlexStocks/getty/util"
 )
 
 func TestSessionStatCounterBoundary(t *testing.T) {
@@ -46,6 +48,16 @@ func TestSessionStatCounterBoundary(t *testing.T) {
 }
 
 func BenchmarkSessionStatAccounting(b *testing.B) {
+	prev, level := log.GetLogger(), log.GetLoggerLevel()
+	if err := log.SetLoggerLevel(log.LoggerLevelWarn); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		if err := log.SetLoggerLevel(level); err != nil {
+			b.Error(err)
+		}
+		log.SetLogger(prev)
+	})
 	s := newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER))
 	var payload any = make([]byte, 1024)
 	b.ReportAllocs()
