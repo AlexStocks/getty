@@ -516,9 +516,9 @@ type codecPollingReader struct {
 	buf  []byte
 	next int
 	end  int
-	// progress is true once bytes were delivered to the decoder after the last
-	// decode boundary (see boundary), i.e. the decoder may be holding part of
-	// a codec block.
+	// At refill, progress says whether the decoder received bytes after
+	// the last decode boundary. Buffered byte reads defer this update
+	// until the last byte, just before another fill becomes possible.
 	progress bool
 	// lastDelivery is when the decoder last received bytes.
 	lastDelivery time.Time
@@ -573,7 +573,12 @@ func (r *codecPollingReader) ReadByte() (byte, error) {
 	}
 	b := r.buf[r.next]
 	r.next++
-	r.markDelivery()
+	// Only fill consults the stall clock, and it cannot run until the
+	// buffer is empty. Timestamp the final byte, even if a decode
+	// boundary fell inside this buffer and reset progress.
+	if r.next == r.end {
+		r.markDelivery()
+	}
 	return b, nil
 }
 
