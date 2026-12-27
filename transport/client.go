@@ -30,7 +30,6 @@ import (
 )
 
 import (
-	gxbytes "github.com/dubbogo/gost/bytes"
 	gxnet "github.com/dubbogo/gost/net"
 	gxsync "github.com/dubbogo/gost/sync"
 
@@ -76,6 +75,7 @@ type client struct {
 
 	newSession NewSessionCallback
 	ssMap      map[Session]struct{}
+	udpProbe   *net.UDPConn // single-flight reconnect owns at most one outstanding probe
 
 	// reconnectDone is the running loop's completion channel (nil while idle);
 	// reconnectPending records triggers that arrived while a loop runs, to be
@@ -217,17 +217,13 @@ func (c *client) dialUDP() Session {
 		localAddr *net.UDPAddr
 		peerAddr  *net.UDPAddr
 		length    int
-		bufp      *[]byte
-		buf       []byte
+		buf       [128]byte
 	)
 
 	// #106: single attempt; reConnect() owns bounded retry/back-off.
 	if c.IsClosed() {
 		return nil
 	}
-	bufp = gxbytes.GetBytes(128)
-	defer gxbytes.PutBytes(bufp)
-	buf = *bufp
 	localAddr = &net.UDPAddr{IP: net.IPv4zero, Port: 0}
 	peerAddr, err = net.ResolveUDPAddr("udp", c.addr)
 	if err != nil {
@@ -249,7 +245,24 @@ func (c *client) dialUDP() Session {
 		return nil
 	}
 
-	// check connection alive by write/read action
+	// Register before sending so Close can interrupt a silent peer. Never
+	// hold the client lock across a socket operation.
+	c.Lock()
+	if c.IsClosed() {
+		c.Unlock()
+		_ = conn.Close()
+		return nil
+	}
+	c.udpProbe = conn
+	c.Unlock()
+	defer func() {
+		c.Lock()
+		c.udpProbe = nil
+		c.Unlock()
+	}()
+
+	// Getty endpoints acknowledge with an empty datagram. Older peers stay
+	// silent, so preserve the original timeout and asynchronous error checks.
 	if err := conn.SetWriteDeadline(time.Now().Add(1e9)); err != nil {
 		log.Warnf("failed to set write deadline: %+v", err)
 	}
@@ -261,11 +274,11 @@ func (c *client) dialUDP() Session {
 	if err := conn.SetReadDeadline(time.Now().Add(1e9)); err != nil {
 		log.Warnf("failed to set read deadline: %+v", err)
 	}
-	length, err = conn.Read(buf)
+	length, err = conn.Read(buf[:])
 	if netErr, ok := perrors.Cause(err).(net.Error); ok && netErr.Timeout() {
 		err = nil
 	}
-	if err != nil {
+	if err != nil || c.IsClosed() {
 		log.Infof("conn{%#v}.Read() = {length:%d, err:%+v}", conn, length, perrors.WithStack(err))
 		_ = conn.Close()
 		return nil
@@ -664,9 +677,13 @@ func (c *client) stop() {
 	c.Do(func() {
 		c.Lock()
 		close(c.done)
+		probe := c.udpProbe
 		sessions := c.ssMap
 		c.ssMap = nil
 		c.Unlock()
+		if probe != nil {
+			_ = probe.Close()
+		}
 
 		for ss := range sessions {
 			c.closeMember(ss.(*session))

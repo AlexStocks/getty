@@ -1080,13 +1080,12 @@ func (u *gettyUDPConn) recv(p []byte) (int, *net.UDPAddr, error) {
 // write udp packet, @ctx should be of type UDPContext
 func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 	var (
-		err         error
-		currentTime time.Time
-		length      int
-		ok          bool
-		ctx         UDPContext
-		buf         []byte
-		peerAddr    *net.UDPAddr
+		err      error
+		length   int
+		ok       bool
+		ctx      UDPContext
+		buf      []byte
+		peerAddr *net.UDPAddr
 	)
 
 	if ctx, ok = udpCtx.(UDPContext); !ok {
@@ -1102,16 +1101,9 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 		}
 	}
 
-	if timeout := u.WriteTimeout(); timeout > 0 {
-		// Set Deadline every time, since golang has fixed the performance issue
-		// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
-		currentTime = time.Now()
-		if err = u.conn.SetWriteDeadline(currentTime.Add(timeout)); err != nil {
-			return 0, perrors.WithStack(err)
-		}
-		u.wLastDeadline.Store(currentTime.UnixNano())
+	if err := u.refreshWriteDeadline(); err != nil {
+		return 0, perrors.WithStack(err)
 	}
-
 	if length, _, err = u.conn.WriteMsgUDP(buf, nil, peerAddr); err == nil {
 		u.writeBytes.Add((uint32)(len(buf)))
 		u.writePkgNum.Add(1)
@@ -1121,6 +1113,20 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 	}
 
 	return length, perrors.WithStack(err)
+}
+
+func (u *gettyUDPConn) refreshWriteDeadline() error {
+	if timeout := u.WriteTimeout(); timeout > 0 {
+		// Set Deadline every time, since golang has fixed the performance issue
+		// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
+		currentTime := time.Now()
+		if err := u.conn.SetWriteDeadline(currentTime.Add(timeout)); err != nil {
+			return err
+		}
+		u.wLastDeadline.Store(currentTime.UnixNano())
+	}
+
+	return nil
 }
 
 // close udp connection
