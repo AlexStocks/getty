@@ -668,12 +668,26 @@ func (c *client) stop() {
 		c.ssMap = nil
 		c.Unlock()
 
-		for s := range sessions {
-			s.RemoveAttribute(sessionClientKey)
-			s.RemoveAttribute(ignoreReconnectKey)
-			s.Close()
+		for ss := range sessions {
+			c.closeMember(ss.(*session))
 		}
 	})
+}
+
+// A partially filled map can still contain reset sessions. Pin a live
+// generation through Close so Reset cannot replace it after the check.
+// Draining sessions still belong to this client and must be interrupted.
+func (c *client) closeMember(s *session) {
+	s.lock.RLock()
+	owner, generation := s.endPoint, s.lifecycle
+	s.lock.RUnlock()
+	if owner != c || !generation.TryAcquire() {
+		return
+	}
+	defer generation.Release()
+	s.RemoveAttribute(sessionClientKey)
+	s.RemoveAttribute(ignoreReconnectKey)
+	s.Close()
 }
 
 func (c *client) IsClosed() bool {

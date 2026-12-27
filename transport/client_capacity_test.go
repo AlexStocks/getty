@@ -92,3 +92,19 @@ func TestPoolFillReclaimsStaleSlotAtCapacity(t *testing.T) {
 		t.Fatal("retained detached session")
 	}
 }
+
+func TestUnderfilledPoolCloseSkipsDetachedSession(t *testing.T) {
+	c := newClient(TCP_CLIENT, WithServerAddress("127.0.0.1:1"), WithConnectionNumber(3))
+	old := closeClientPoolSession(t, c, true)
+	live := poolCandidate(c)
+	if !c.registerCandidate(live) {
+		t.Fatal("missed free slot")
+	}
+	c.Close()
+	if old.IsClosed() {
+		t.Fatal("client closed the replacement generation")
+	}
+	if !live.IsClosed() {
+		t.Fatal("client left active session open")
+	}
+}
