@@ -78,3 +78,16 @@ numbers as a smoke test and repeat on dedicated hardware for release decisions.
 ```sh
 go test ./benchmark -run '^$' -bench 'BenchmarkEchoPingPong/(tcp|ws)/^1K$|BenchmarkEchoPipeline/^inflight=8$/^1K$' -cpu=4 -benchmem -benchtime=250ms -count=6
 ```
+
+### Integration with #247
+
+Compared 72cafee with 2aac7a4 using the same 1 KiB echo cases at 500 ms,
+six alternating runs each. TCP pipeline median throughput went from 55.4 to
+58.9 MB/s. TCP ping-pong P99 went from 301 to 240 µs. WS P99 went from
+261 to 499 µs, so we repeated just WS without concurrent tests.
+
+Ten alternating pairs at 1 s per sample yielded WS throughput of 23.72 vs
+23.42 MB/s, P99 of 122.35 vs 128.46 µs, and 25 vs 23 allocations per round
+trip. The individual P99 values ranged from 108 to 556 µs on the baseline
+and 111 to 276 µs on the branch. This does not establish a latency gain.
+The repeatable result across these runs is two fewer allocations per exchange.

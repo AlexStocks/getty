@@ -32,7 +32,11 @@ func TestClientCandidateLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer ln.Close()
+			defer func() {
+				if err := ln.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			c := newClient(TCP_CLIENT, WithServerAddress(ln.Addr().String()), WithConnectionNumber(1))
 			defer c.Close()
 			var reset <-chan error
@@ -83,7 +87,9 @@ func TestSessionConcurrentReplacement(t *testing.T) {
 		}
 	})
 	for range 512 {
-		s.readPackage([]byte("a"))
+		if _, _, err := s.readPackage([]byte("a")); err != nil {
+			t.Error(err)
+		}
 	}
 	s.shutdown(nil)
 	wg.Wait()
@@ -101,9 +107,20 @@ func TestCloseStopsBufferedDecoding(t *testing.T) {
 }
 
 func TestAttributePanicUnlocks(t *testing.T) {
-	for _, op := range []func(Session){func(s Session) { s.GetAttribute([]byte{}) }, func(s Session) { s.SetAttribute([]byte{}, 1) }, func(s Session) { s.RemoveAttribute([]byte{}) }} {
+	for _, op := range []func(Session){
+		func(s Session) { s.GetAttribute([]byte{}) },
+		func(s Session) { s.SetAttribute([]byte{}, 1) },
+		func(s Session) { s.RemoveAttribute([]byte{}) },
+	} {
 		s := newTCPSession(&eofDataNetConn{}, nil).(*session)
-		func() { defer func() { recover() }(); op(s) }()
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("invalid key did not trigger the panic path")
+				}
+			}()
+			op(s)
+		}()
 		if !s.lock.TryLock() {
 			t.Fatal("attribute panic leaked session lock")
 		}

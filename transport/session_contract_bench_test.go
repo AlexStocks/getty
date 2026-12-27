@@ -34,7 +34,9 @@ func BenchmarkContract(b *testing.B) {
 	b.Run("Reader", func(b *testing.B) {
 		data := []byte("message")
 		for b.Loop() {
-			s.readPackage(data)
+			if _, _, err := s.readPackage(data); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 	b.Run("BusyTick", func(b *testing.B) {
