@@ -734,11 +734,10 @@ func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, s
 		return 0, 0, ErrSessionClosed
 	}
 	if 0 < timeout {
-		// #103: save & restore so a per-call timeout does not permanently
-		// rewrite the connection's write deadline for subsequent writes.
-		origWriteTimeout := gc.WriteTimeout()
-		gc.SetWriteTimeout(timeout)
-		defer gc.SetWriteTimeout(origWriteTimeout)
+		// Only this packet owns the override. Restoring an earlier default
+		// would overwrite a concurrent SetWriteTimeout, even for equal values.
+		gc.writeOverride.Store(timeout)
+		defer gc.writeOverride.Store(0)
 	}
 	if _, ok := conn.(*gettyWSConn); ok {
 		if err := s.checkWebsocketPayload(len(pkgBytes)); err != nil {
@@ -1597,7 +1596,7 @@ func (s *session) stop() {
 			if err := conn.SetReadDeadline(now.Add(s.ReadTimeout())); err != nil {
 				log.Warnf("failed to set read deadline: %+v", err)
 			}
-			if err := conn.SetWriteDeadline(now.Add(s.WriteTimeout())); err != nil {
+			if err := conn.SetWriteDeadline(now.Add(s.stopWriteTimeout())); err != nil {
 				log.Warnf("failed to set write deadline: %+v", err)
 			}
 		}
@@ -1858,12 +1857,26 @@ func (s *session) ReadTimeout() time.Duration {
 // WriteTimeout mirrors ReadTimeout. Without it the promoted Connection method
 // was called directly, so stop() panicked once gc()/Reset() had nil-ed
 // s.Connection (issue #112).
+// stopWriteTimeout keeps a shorter packet timeout in effect while stopping.
+// Taking packetLock here would wait for the very write we need to interrupt.
+func (s *session) stopWriteTimeout() time.Duration {
+	if c := s.gettyConn(); c != nil {
+		return min(c.wTimeout.Load(), c.WriteTimeout())
+	}
+	return s.WriteTimeout()
+}
+
 func (s *session) WriteTimeout() time.Duration {
 	if s == nil {
 		return time.Duration(0)
 	}
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	// Public callers observe the configured default, including during an
+	// exclusive packet write. Only the transport uses the effective timeout.
+	if c := gettyConnOf(s.Connection); c != nil {
+		return c.wTimeout.Load()
+	}
 	if s.Connection != nil {
 		return s.Connection.WriteTimeout()
 	}
