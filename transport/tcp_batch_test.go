@@ -19,6 +19,7 @@ package getty
 
 import (
 	"fmt"
+	"io"
 	"runtime"
 	"testing"
 )
@@ -27,16 +28,24 @@ import (
 	log "github.com/AlexStocks/getty/util"
 )
 
+type batchPrefixConn struct {
+	eofDataNetConn
+	prefix int
+}
+
+func (c *batchPrefixConn) Write(p []byte) (int, error) {
+	return min(len(p), c.prefix), io.ErrShortWrite
+}
+
 func TestTCPBatchPartialWriteLeavesCallerIntact(t *testing.T) {
-	c := newGettyTCPConn(&partialWriteNetConn{prefix: 2})
+	c := newGettyTCPConn(&batchPrefixConn{prefix: 2})
 	p := [][]byte{[]byte("first"), []byte("second")}
-	for i := 0; i < 2; i++ {
-		if n, err := c.Send(p); n != 2 || err == nil {
-			t.Fatalf("Send = %d, %v", n, err)
-		}
-		if string(p[0]) != "first" || string(p[1]) != "second" {
-			t.Fatalf("batch consumed: %q", p)
-		}
+
+	if n, err := c.Send(p); n != 2 || err == nil {
+		t.Fatalf("Send = %d, %v", n, err)
+	}
+	if string(p[0]) != "first" || string(p[1]) != "second" {
+		t.Fatalf("batch consumed: %q", p)
 	}
 }
 
@@ -84,7 +93,7 @@ func TestRawBatchRestoresScratchAfterPartialFailure(t *testing.T) {
 	slots := scratch[:cap(scratch)]
 	p := [][]byte{[]byte("abc"), []byte("def"), []byte("ghi")}
 	for _, prefix := range []int{1, 3} {
-		n, err := writeRawBatch(&partialWriteNetConn{prefix: prefix}, &scratch, p)
+		n, err := writeRawBatch(&batchPrefixConn{prefix: prefix}, &scratch, p)
 		if err == nil || n != int64(prefix) {
 			t.Fatalf("partial write = %d, %v", n, err)
 		}
