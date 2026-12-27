@@ -396,22 +396,34 @@ func clientSessionActive(ss Session) bool {
 	return s.Connection != nil && s.lifecycle.State() == lc.Active
 }
 
-func (c *client) sessionNum() int {
-	var num int
-
-	c.Lock()
+// activeCountLocked also removes sessions that are draining, closed or
+// detached. The caller holds the client lock.
+func (c *client) activeCountLocked() int {
 	for s := range c.ssMap {
 		if !clientSessionActive(s) {
 			delete(c.ssMap, s)
 		}
 	}
-	num = len(c.ssMap)
-	c.Unlock()
-
-	return num
+	return len(c.ssMap)
 }
 
-func (c *client) poolFull() bool { return c.sessionNum() >= c.number }
+func (c *client) sessionNum() int {
+	c.Lock()
+	defer c.Unlock()
+	return c.activeCountLocked()
+}
+
+// Map size bounds the number of active sessions from above. During a
+// successful fill, only the final capacity check needs to inspect sessions.
+func (c *client) poolFullLocked() bool {
+	return len(c.ssMap) >= c.number && c.activeCountLocked() >= c.number
+}
+
+func (c *client) poolFull() bool {
+	c.Lock()
+	defer c.Unlock()
+	return c.poolFullLocked()
+}
 
 func (c *client) connect() bool {
 	var (
@@ -471,15 +483,11 @@ func (c *client) connect() bool {
 // the current attempt or schedules a replacement, never both.
 func (c *client) registerCandidate(s *session) bool {
 	c.Lock()
-	// #130: prune and check capacity under the same lock as insertion.
-	for existing := range c.ssMap {
-		if !clientSessionActive(existing) {
-			delete(c.ssMap, existing)
-		}
-	}
+	// #130: recheck under the insertion lock even after a successful dial.
+	full := c.poolFullLocked()
 	s.lock.Lock()
 	active := s.Connection != nil && s.lifecycle.State() == lc.Active
-	accepted := active && c.ssMap != nil && len(c.ssMap) < c.number
+	accepted := active && c.ssMap != nil && !full
 	if accepted {
 		s.pendingAdmission = false
 		c.ssMap[s] = struct{}{}
@@ -629,7 +637,8 @@ func (c *client) reConnect() {
 			continue
 		}
 		reconnectAttempts++
-		if c.IsClosed() || c.poolFull() || reconnectAttempts >= maxReconnectAttempts {
+		// Reclaim stale entries even if a failed fill never reaches capacity.
+		if c.IsClosed() || c.sessionNum() >= c.number || reconnectAttempts >= maxReconnectAttempts {
 			return
 		}
 
