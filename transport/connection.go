@@ -137,10 +137,11 @@ type gettyConn struct {
 	active        uatomic.Int64    // last active, in milliseconds
 	rTimeout      uatomic.Duration // network current limiting
 	wTimeout      uatomic.Duration
-	rLastDeadline uatomic.Int64 // last network read time, unix nanoseconds
-	wLastDeadline uatomic.Int64 // last network write time, unix nanoseconds
-	local         string        // local address
-	peer          string        // peer address
+	writeOverride uatomic.Duration // only the exclusive WritePkg owner may change this
+	rLastDeadline uatomic.Int64    // last network read time, unix nanoseconds
+	wLastDeadline uatomic.Int64    // last network write time, unix nanoseconds
+	local         string           // local address
+	peer          string           // peer address
 	ss            Session
 }
 
@@ -198,6 +199,9 @@ func (c *gettyConn) SetReadTimeout(rTimeout time.Duration) {
 }
 
 func (c *gettyConn) WriteTimeout() time.Duration {
+	if override := c.writeOverride.Load(); override > 0 {
+		return override
+	}
 	return c.wTimeout.Load()
 }
 
@@ -633,7 +637,7 @@ func (w *codecPollingWriter) Write(p []byte) (int, error) {
 	lastProgress := time.Now()
 	for written < len(p) {
 		var deadline time.Time
-		if timeout := t.wTimeout.Load(); timeout > 0 {
+		if timeout := t.WriteTimeout(); timeout > 0 {
 			// the poll must wake up no later than the stall deadline, otherwise
 			// a wTimeout larger than codecStallTimeout would delay stall
 			// detection by up to a whole poll interval.
@@ -883,7 +887,7 @@ func (t *gettyTCPConn) writePackage(pkg any, writer io.Writer, codecEnabled bool
 			defer t.rawWriteMu.Unlock()
 		}
 		// A codec stream manages its deadlines in codecPollingWriter.
-		if timeout := t.wTimeout.Load(); timeout > 0 {
+		if timeout := t.WriteTimeout(); timeout > 0 {
 			now := time.Now()
 			if err := t.conn.SetWriteDeadline(now.Add(timeout)); err != nil {
 				return 0, false, err
@@ -1084,11 +1088,11 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 		}
 	}
 
-	if u.wTimeout.Load() > 0 {
+	if timeout := u.WriteTimeout(); timeout > 0 {
 		// Set Deadline every time, since golang has fixed the performance issue
 		// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
 		currentTime = time.Now()
-		if err = u.conn.SetWriteDeadline(currentTime.Add(u.wTimeout.Load())); err != nil {
+		if err = u.conn.SetWriteDeadline(currentTime.Add(timeout)); err != nil {
 			return 0, perrors.WithStack(err)
 		}
 		u.wLastDeadline.Store(currentTime.UnixNano())
@@ -1231,8 +1235,12 @@ func (w *gettyWSConn) recv(maxMsgLen int32) ([]byte, error) {
 
 // updateWriteDeadline refreshes the Gorilla write deadline under writeLock.
 // The caller must hold writeLock until the associated message write completes.
-func (w *gettyWSConn) updateWriteDeadline() error {
+func (w *gettyWSConn) updateWriteDeadline(messageType int) error {
+	// Ping, Pong and Close are independent of the current application write.
 	timeout := w.wTimeout.Load()
+	if messageType == websocket.BinaryMessage {
+		timeout = w.WriteTimeout()
+	}
 	if timeout <= 0 {
 		return nil
 	}
@@ -1315,7 +1323,7 @@ func (w *gettyWSConn) threadSafeWriteMessage(messageType int, data []byte) error
 	w.writeLock.Lock()
 	defer w.writeLock.Unlock()
 	w.streamStarted.Store(true)
-	if err := w.updateWriteDeadline(); err != nil {
+	if err := w.updateWriteDeadline(messageType); err != nil {
 		log.Warnf("failed to update write deadline: %+v", err)
 	}
 	if err := w.conn.WriteMessage(messageType, data); err != nil {

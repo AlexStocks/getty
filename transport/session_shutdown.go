@@ -73,7 +73,7 @@ func (s *session) stop() {
 			if err := conn.SetReadDeadline(now.Add(s.ReadTimeout())); err != nil {
 				log.Warnf("failed to set read deadline: %+v", err)
 			}
-			if err := conn.SetWriteDeadline(now.Add(s.WriteTimeout())); err != nil {
+			if err := conn.SetWriteDeadline(now.Add(s.stopWriteTimeout())); err != nil {
 				log.Warnf("failed to set write deadline: %+v", err)
 			}
 		}
