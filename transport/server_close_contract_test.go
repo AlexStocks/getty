@@ -219,7 +219,7 @@ func TestServerCloseStartupTransports(t *testing.T) {
 	if phase == "new-session" {
 		waitForReset(t, closeCallbackDone)
 		ss.grWG.Wait()
-		ss.lifecycle.wait()
+		ss.lifecycle.Wait()
 		if !ss.IsClosed() || ss.Conn() != nil || closeCalls.Load() != 1 {
 			t.Fatal("interrupted initialization did not clean up the session exactly once")
 		}
@@ -229,7 +229,7 @@ func TestServerCloseStartupTransports(t *testing.T) {
 	} else {
 		waitForReset(t, closed)
 		ss.grWG.Wait()
-		ss.lifecycle.wait()
+		ss.lifecycle.Wait()
 	}
 }
 
@@ -318,7 +318,7 @@ func TestServerStartupFailureReleasesActivity(t *testing.T) {
 				}
 				waitForReset(t, closeCallbackDone)
 				ss.(*session).grWG.Wait()
-				ss.(*session).lifecycle.wait()
+				ss.(*session).lifecycle.Wait()
 				if !ss.IsClosed() || ss.Conn() != nil {
 					t.Fatal("initialization failure left session resources attached")
 				}
@@ -340,7 +340,7 @@ func TestServerStartupFailureReleasesActivity(t *testing.T) {
 				waitForReset(t, closeDone)
 				if phase == "open" {
 					ss.(*session).grWG.Wait()
-					ss.(*session).lifecycle.wait()
+					ss.(*session).lifecycle.Wait()
 				}
 			})
 		}
@@ -398,7 +398,7 @@ func TestServerCloseWaitsDuringPostCallbackCleanup(t *testing.T) {
 	finish()
 	waitForReset(t, closed)
 	ss.grWG.Wait()
-	ss.lifecycle.wait()
+	ss.lifecycle.Wait()
 }
 
 // TestServerCloseAndResetFromOnOpen keeps startup cleanup within the session's
@@ -498,7 +498,7 @@ func TestServerCloseAndResetBeforeOnOpen(t *testing.T) {
 						t.Fatal("reset did not complete")
 					}
 					waitForReset(t, oldDone)
-					lifecycle.wait()
+					lifecycle.Wait()
 					srv.Close()
 					if calls.Load() != 1 || ss.IsClosed() || ss.Conn() != nil {
 						t.Fatal("cleanup did not preserve the completed reset state")

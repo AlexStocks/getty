@@ -54,7 +54,7 @@ func BenchmarkContract(b *testing.B) {
 		for b.Loop() {
 			ss := newTCPSession(&eofDataNetConn{}, nil).(*session)
 			ss.stop()
-			ss.lifecycle.wait()
+			ss.lifecycle.Wait()
 		}
 	})
 	b.Run("Attribute", func(b *testing.B) {

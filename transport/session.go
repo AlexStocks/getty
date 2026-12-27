@@ -42,6 +42,7 @@ import (
 )
 
 import (
+	lc "github.com/AlexStocks/getty/transport/internal/lifecycle"
 	log "github.com/AlexStocks/getty/util"
 )
 
@@ -156,7 +157,7 @@ type session struct {
 	// heartbeat
 	period         time.Duration
 	heartbeatTimer *gxtime.Timer
-	lifecycle      *sessionLifecycle
+	lifecycle      *lc.Lifecycle
 	// timerWheel, when set, replaces defaultTimerWheel for the heartbeat.
 	// Tests use it to refuse or observe heartbeat timers.
 	timerWheel heartbeatTimerWheel
@@ -188,55 +189,9 @@ type heartbeatTimerWheel interface {
 	AddTimer(f gxtime.TimerFunc, typ gxtime.TimerType, period time.Duration, arg any) (*gxtime.Timer, error)
 }
 
-type sessionLifecycle struct {
-	lock   sync.Mutex
-	closed bool
-	wg     sync.WaitGroup
-}
-
-func newSessionLifecycle() *sessionLifecycle {
-	return &sessionLifecycle{}
-}
-
-func (l *sessionLifecycle) acquire() bool {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-	if l.closed {
-		return false
-	}
-	l.wg.Add(1)
-	return true
-}
-
-func (l *sessionLifecycle) release() {
-	l.wg.Done()
-}
-
-func (l *sessionLifecycle) addClosingTask() {
-	l.lock.Lock()
-	l.wg.Add(1)
-	l.lock.Unlock()
-}
-
-func (l *sessionLifecycle) close() {
-	l.lock.Lock()
-	l.closed = true
-	l.lock.Unlock()
-}
-
-func (l *sessionLifecycle) isClosed() bool {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-	return l.closed
-}
-
-func (l *sessionLifecycle) wait() {
-	l.wg.Wait()
-}
-
 type heartbeatContext struct {
 	session   *session
-	lifecycle *sessionLifecycle
+	lifecycle *lc.Lifecycle
 	running   uatomic.Bool
 }
 
@@ -250,7 +205,7 @@ func newSession(endPoint EndPoint, conn Connection) *session {
 		maxMsgLen: maxReadBufLen,
 
 		period:    period,
-		lifecycle: newSessionLifecycle(),
+		lifecycle: lc.New(),
 
 		once:  &sync.Once{},
 		done:  make(chan struct{}),
@@ -367,11 +322,14 @@ func (s *session) reset() {
 	if conn := s.Conn(); conn != nil {
 		_ = conn.Close()
 	}
-	lifecycle := s.stopHeartbeat()
+	generation := s.stopHeartbeat()
 	s.grWG.Wait()
 	s.gc()
-	if lifecycle != nil {
-		lifecycle.wait()
+	if generation != nil {
+		// Startup and the read loop have exited and gc has registered its cleanup.
+		generation.FinishClose()
+		generation.Seal()
+		generation.Wait()
 	}
 	s.packetLock.Lock()
 	defer s.packetLock.Unlock()
@@ -395,7 +353,7 @@ func (s *session) reset() {
 	s.done = make(chan struct{})
 	s.period = period
 	s.heartbeatTimer = nil
-	s.lifecycle = newSessionLifecycle()
+	s.lifecycle = new(lc.Lifecycle)
 	s.wait = pendingDuration
 	s.attrs = gxcontext.NewValuesContext(context.Background())
 	s.grNum.Store(0)
@@ -680,10 +638,10 @@ func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, s
 	s.lock.RLock()
 	lifecycle, writer := s.lifecycle, s.writer
 	s.lock.RUnlock()
-	if lifecycle == nil || !lifecycle.acquire() {
+	if lifecycle == nil || !lifecycle.TryAcquire() {
 		return 0, 0, ErrSessionClosed
 	}
-	defer lifecycle.release()
+	defer lifecycle.Release()
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -1008,13 +966,13 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	// wheel's action queue is full. Report a closed lifecycle here, on the
 	// wheel goroutine, so the wheel removes the node itself within one period.
 	// The check inside run cannot do this: run executes off the timer wheel.
-	if ctx.lifecycle.isClosed() {
+	if ctx.lifecycle.Stopped() {
 		return ErrSessionClosed
 	}
 	ss := ctx.session
 
 	run := func() {
-		if ctx.lifecycle.isClosed() {
+		if ctx.lifecycle.Stopped() {
 			return
 		}
 		ss.lock.RLock()
@@ -1054,10 +1012,10 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	}
 	if taskPool := endPoint.GetTaskPool(); taskPool != nil {
 		taskPool.AddTaskAlways(func() {
-			if !ctx.lifecycle.acquire() {
+			if !ctx.lifecycle.TryAcquire() {
 				return
 			}
-			defer ctx.lifecycle.release()
+			defer ctx.lifecycle.Release()
 			run()
 		})
 		return nil
@@ -1069,12 +1027,12 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	if !ctx.running.CompareAndSwap(false, true) {
 		return nil
 	}
-	if !ctx.lifecycle.acquire() {
+	if !ctx.lifecycle.TryAcquire() {
 		ctx.running.Store(false)
 		return ErrSessionClosed
 	}
 	go func() {
-		defer ctx.lifecycle.release()
+		defer ctx.lifecycle.Release()
 		defer ctx.running.Store(false)
 		run()
 	}()
@@ -1183,6 +1141,13 @@ func (s *session) run() error {
 		return nil
 	}
 	defer s.grWG.Done()
+	if !s.lifecycle.BeginOpen() {
+		if s.lifecycle.Stopped() {
+			s.stop()
+			s.gc()
+		}
+		return nil
+	}
 	if s.Connection == nil || s.listener == nil || s.writer == nil {
 		errStr := fmt.Sprintf("session{name:%s, conn:%#v, listener:%#v, writer:%#v}",
 			s.name, s.Connection, s.listener, s.writer)
@@ -1204,6 +1169,12 @@ func (s *session) run() error {
 		return nil
 	}
 
+	if !s.lifecycle.Activate() {
+		// OnOpen succeeded but closed the session. Pair it with OnClose without
+		// starting a timer or reader on a stopped connection.
+		s.finishStartup(nil)
+		return nil
+	}
 	if err := s.startHeartbeat(); err != nil {
 		// #189: this runs on the accept or connect goroutine, where a panic
 		// kills the process. OnOpen has already succeeded, so the session ends
@@ -1217,12 +1188,7 @@ func (s *session) run() error {
 		// calling Server.Close() would wait for itself. Run the teardown on a
 		// session goroutine instead, tracked like the read loop, so Reset waits
 		// for it. Startup still holds grWG here, so the count never drops to 0.
-		s.grNum.Add(1)
-		s.grWG.Add(1)
-		go func() {
-			defer s.grWG.Done()
-			s.shutdown(err)
-		}()
+		s.finishStartup(err)
 		return err
 	}
 
@@ -1236,6 +1202,14 @@ func (s *session) run() error {
 	return nil
 }
 
+// finishStartup hands off teardown before the startup registration is released.
+// A terminal callback may call Server.Close and cannot run on the accept worker.
+func (s *session) finishStartup(err error) {
+	s.grNum.Add(1)
+	s.grWG.Add(1)
+	go func() { defer s.grWG.Done(); s.shutdown(err) }()
+}
+
 func (s *session) addTask(pkg any) {
 	s.lock.RLock()
 	lifecycle := s.lifecycle
@@ -1243,10 +1217,10 @@ func (s *session) addTask(pkg any) {
 	s.lock.RUnlock()
 
 	f := func() {
-		if lifecycle == nil || !lifecycle.acquire() {
+		if lifecycle == nil || !lifecycle.TryAcquire() {
 			return
 		}
-		defer lifecycle.release()
+		defer lifecycle.Release()
 
 		// If the session is closed, there is no need to perform CPU-intensive operations.
 		if s.IsClosed() {
@@ -1588,9 +1562,12 @@ func (s *session) stop() {
 	// dropping the reconnect. Always going through once.Do makes repeat callers
 	// wait for the body, so the attributes are still readable when it finishes.
 	s.lock.RLock()
-	once := s.once
+	once, generation := s.once, s.lifecycle
 	s.lock.RUnlock()
 	once.Do(func() {
+		if generation != nil {
+			generation.BeginClose()
+		}
 		// let read/Write timeout asap
 		now := time.Now()
 		if conn := s.Conn(); conn != nil {
@@ -1602,18 +1579,18 @@ func (s *session) stop() {
 			}
 		}
 		close(s.done)
-		lifecycle := s.stopHeartbeat()
+		s.stopHeartbeat()
 
 		s.closeCallbackMutex.RLock()
 		closeCallbacks := s.closeCallback
 		s.closeCallbackMutex.RUnlock()
-		if lifecycle != nil {
-			lifecycle.addClosingTask()
+		if generation != nil {
+			generation.AddCleanup()
 		}
 
-		go func(sessionToken string, closeCallbacks callbacks, lifecycle *sessionLifecycle) {
+		go func(sessionToken string, closeCallbacks callbacks, lifecycle *lc.Lifecycle) {
 			if lifecycle != nil {
-				defer lifecycle.release()
+				defer lifecycle.Release()
 			}
 			defer func() {
 				if r := recover(); r != nil {
@@ -1627,7 +1604,7 @@ func (s *session) stop() {
 			}()
 
 			s.invokeCallback(closeCallbacks.Invoke)
-		}(s.sessionToken(), closeCallbacks, lifecycle)
+		}(s.sessionToken(), closeCallbacks, generation)
 
 		clt, cltFound := s.GetAttribute(sessionClientKey).(*client)
 		ignoreReconnect, flagFound := s.GetAttribute(ignoreReconnectKey).(bool)
@@ -1637,7 +1614,7 @@ func (s *session) stop() {
 	})
 }
 
-func (s *session) stopHeartbeat() *sessionLifecycle {
+func (s *session) stopHeartbeat() *lc.Lifecycle {
 	s.lock.Lock()
 	timer := s.heartbeatTimer
 	s.heartbeatTimer = nil
@@ -1651,7 +1628,7 @@ func (s *session) stopHeartbeat() *sessionLifecycle {
 		timer.Stop()
 	}
 	if lifecycle != nil {
-		lifecycle.close()
+		lifecycle.BeginClose()
 	}
 	return lifecycle
 }
@@ -1675,7 +1652,7 @@ func lingerSeconds(wait time.Duration) int {
 func (s *session) gc() {
 	var conn Connection
 	var wait time.Duration
-	var lifecycle *sessionLifecycle
+	var lifecycle *lc.Lifecycle
 	var endPoint EndPoint
 
 	s.lock.Lock()
@@ -1686,10 +1663,13 @@ func (s *session) gc() {
 		wait = s.wait
 		lifecycle = s.lifecycle
 		endPoint = s.endPoint
+		if lifecycle != nil {
+			lifecycle.FinishClose()
+		}
 		if conn != nil && lifecycle != nil {
 			// Register cleanup before another gc/reset can see the detached
 			// connection and begin waiting for lifecycle completion.
-			lifecycle.addClosingTask()
+			lifecycle.AddCleanup()
 		}
 	}
 	s.lock.Unlock()
@@ -1705,9 +1685,9 @@ func (s *session) gc() {
 		}
 	}
 
-	go func(conn Connection, wait time.Duration, lifecycle *sessionLifecycle) {
+	go func(conn Connection, wait time.Duration, lifecycle *lc.Lifecycle) {
 		if conn != nil && lifecycle != nil {
-			defer lifecycle.release()
+			defer lifecycle.Release()
 		}
 		if conn != nil {
 			// A zero linger resets the TCP socket used by TCP and WS sessions.

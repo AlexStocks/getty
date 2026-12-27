@@ -228,7 +228,7 @@ func TestEventCallbackPanicChild(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		ss.grWG.Wait()
-		lifecycle.wait()
+		lifecycle.Wait()
 		close(done)
 	}()
 	waitForEventPanic(t, done, "faulty session cleanup")
@@ -240,8 +240,8 @@ func TestEventCallbackPanicChild(t *testing.T) {
 	if ss.Connection != nil || ss.heartbeatTimer != nil || ss.grNum.Load() != 0 {
 		t.Fatal("panic leaked connection, timer or read goroutine")
 	}
-	if lifecycle.acquire() {
-		lifecycle.release()
+	if lifecycle.TryAcquire() {
+		lifecycle.Release()
 		t.Fatal("closed lifecycle still accepts work")
 	}
 	var events []string

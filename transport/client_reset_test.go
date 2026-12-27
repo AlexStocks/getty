@@ -51,7 +51,7 @@ func closeClientPoolSession(t *testing.T, c *client, reset bool) *session {
 		waitForReset(t, <-request)
 	} else {
 		s.grWG.Wait()
-		s.lifecycle.wait()
+		s.lifecycle.Wait()
 	}
 	if s.Conn() != nil {
 		t.Fatal("closed session still has a connection")
