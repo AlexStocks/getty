@@ -429,6 +429,9 @@ func (c *client) connect() bool {
 	c.lastConnect = time.Now()
 	c.Unlock()
 	candidate := ss.(*session)
+	// Set before publishing the fresh session to any callback. The current
+	// attempt owns failures until the pool accepts this candidate (#193).
+	candidate.pendingAdmission = true
 	if !candidate.beginStartup() {
 		return false
 	}
@@ -451,60 +454,47 @@ func (c *client) connect() bool {
 		// (AlexStocks/getty issue #121 defect 3).
 		ss.SetAttribute(sessionClientKey, c)
 		ss.SetAttribute(ignoreReconnectKey, false)
-		// A run error means the heartbeat could not start and the session is
-		// already closed; clientSessionActive below reports it as a failed
-		// connect.
-		_ = ss.(*session).run()
-		c.Lock()
-		if c.ssMap == nil {
-			// the pool is gone (client.stop() already ran): drop the reconnect
-			// attributes like client.stop() does, so closing this session does
-			// not trigger a reconnect, then close it to avoid leaking the
-			// already-started session (AlexStocks/getty issue #121 defect 1).
-			ss.RemoveAttribute(sessionClientKey)
-			ss.RemoveAttribute(ignoreReconnectKey)
-			c.Unlock()
-			ss.Close()
-			return false
-		}
-		if !clientSessionActive(ss) {
-			// Closed or reset during run(): keep the inactive session out of
-			// the pool and report the connect as failed.
-			ss.RemoveAttribute(sessionClientKey)
-			ss.RemoveAttribute(ignoreReconnectKey)
-			c.Unlock()
-			return false
-		}
-		// #130: re-check the pool capacity inside the very critical section that
-		// admits the session. reConnect()'s own size check and this insert live in
-		// different critical sections, and every session close triggers another
-		// reconnect pass, so two passes could both get here and push the pool above
-		// WithConnectionNumber permanently. Inactive sessions are pruned first
-		// so the pool is counted exactly the way sessionNum() counts it.
-		for sess := range c.ssMap {
-			if !clientSessionActive(sess) {
-				delete(c.ssMap, sess)
-			}
-		}
-		if c.number <= len(c.ssMap) {
-			// Reject the surplus session like the other loss paths do: drop the
-			// reconnect attributes so its close does not trigger yet another pass,
-			// then close it (outside the lock) to avoid leaking a live session.
-			ss.RemoveAttribute(sessionClientKey)
-			ss.RemoveAttribute(ignoreReconnectKey)
-			c.Unlock()
-			ss.Close()
-			return false
-		}
-		c.ssMap[ss] = struct{}{}
-		c.Unlock()
-		return true
+		_ = candidate.run()
+		return c.registerCandidate(candidate)
 	}
 	// The candidate has no read loop yet. Keep it registered until all
 	// callbacks and transport cleanup have been handed off to this generation.
 	candidate.Close()
 	candidate.gc()
 	return false
+}
+
+// registerCandidate transfers reconnect ownership exactly once. stop takes
+// the session read lock while marking Closing, so a disconnect either fails
+// the current attempt or schedules a replacement, never both.
+func (c *client) registerCandidate(s *session) bool {
+	c.Lock()
+	// #130: prune and check capacity under the same lock as insertion.
+	for existing := range c.ssMap {
+		if !clientSessionActive(existing) {
+			delete(c.ssMap, existing)
+		}
+	}
+	s.lock.Lock()
+	active := s.Connection != nil && s.lifecycle.State() == lc.Active
+	accepted := active && c.ssMap != nil && len(c.ssMap) < c.number
+	if accepted {
+		s.pendingAdmission = false
+		c.ssMap[s] = struct{}{}
+	}
+	s.lock.Unlock()
+	closed := c.ssMap == nil
+	c.Unlock()
+	if !accepted {
+		s.RemoveAttribute(sessionClientKey)
+		s.RemoveAttribute(ignoreReconnectKey)
+		// A peer can send FIN before insertion. Its reader owns graceful
+		// delivery. Force close only a surplus live socket or a stopped client.
+		if active || closed {
+			s.Close()
+		}
+	}
+	return accepted
 }
 
 // there are two methods to keep connection pool. the first approach is like
