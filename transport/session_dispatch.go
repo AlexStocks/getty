@@ -161,7 +161,7 @@ func (s *session) handleTCPPackage() error {
 		netError net.Error
 		conn     *gettyTCPConn
 		exit     bool
-		eof      bool
+		drain    bool
 		bufLen   int
 		pkgLen   int
 		buf      []byte
@@ -195,7 +195,7 @@ func (s *session) handleTCPPackage() error {
 					break
 				}
 				if perrors.Cause(err) == io.EOF {
-					eof = true
+					drain = true
 					log.Infof("%s, session.conn read EOF, client send over, session exit", s.sessionToken())
 					// A peer's graceful shutdown also needs a replacement connection.
 					// Client shutdown removes the reconnect attributes separately.
@@ -211,6 +211,7 @@ func (s *session) handleTCPPackage() error {
 				if conn.streamErr.Load() == nil {
 					log.Errorf("%s, [session.conn.read] = error:%+v", s.sessionToken(), perrors.WithStack(err))
 				}
+				drain = bufLen > 0 && perrors.Cause(err) == ErrCodecStreamBroken
 				exit = true
 			}
 			break
@@ -262,7 +263,7 @@ func (s *session) handleTCPPackage() error {
 			}
 		}
 		if exit {
-			if eof && err == nil {
+			if drain && err == nil {
 				s.lock.RLock()
 				limit := s.wait
 				var cancel <-chan struct{}

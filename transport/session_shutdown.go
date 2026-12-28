@@ -42,11 +42,7 @@ func (s *session) shutdown(err error) {
 	grNum := s.grNum.Add(-1)
 	log.Infof("%s, [session.shutdown] gr will exit now, left gr num %d", s.sessionToken(), grNum)
 	s.stop()
-	if conn := s.gettyConn(); conn != nil {
-		if streamErr := conn.streamErr.Load(); streamErr != nil {
-			err = streamErr
-		}
-	}
+	err = s.shutdownError(err)
 	if err != nil {
 		log.Errorf("%s, [session.shutdown] error:%+v", s.sessionToken(), perrors.WithStack(err))
 		if listener := s.listenerSnapshot(); listener != nil {
@@ -56,6 +52,25 @@ func (s *session) shutdown(err error) {
 	if listener := s.listenerSnapshot(); listener != nil {
 		s.invokeEventCallback("OnClose", func() { listener.OnClose(s) })
 	}
+}
+
+func (s *session) shutdownError(err error) error {
+	s.lock.RLock()
+	conn := s.Connection
+	s.lock.RUnlock()
+	if tcp, ok := conn.(*gettyTCPConn); ok && err != nil && tcp.streamErr.Load() == nil {
+		if !tcp.rawWriteMu.TryLock() {
+			closeTransport(tcp.conn)
+			tcp.rawWriteMu.Lock()
+		}
+		tcp.rawWriteMu.Unlock()
+	}
+	if base := gettyConnOf(conn); base != nil {
+		if cause := base.streamErr.Load(); cause != nil {
+			return cause
+		}
+	}
+	return err
 }
 
 // stop closes the current lifecycle once and schedules its close callbacks.
@@ -78,17 +93,22 @@ func (s *session) stopGeneration(once *sync.Once, generation *lc.Lifecycle) {
 	once.Do(func() {
 		s.lock.RLock()
 		pending := s.pendingAdmission
+		conn := s.Connection
 		if generation != nil {
 			generation.BeginClose()
 		}
 		s.lock.RUnlock()
 		// let read/Write timeout asap
 		now := time.Now()
-		if conn := s.Conn(); conn != nil {
-			if err := conn.SetReadDeadline(now.Add(s.ReadTimeout())); err != nil {
+		if raw := netConnOf(conn); raw != nil {
+			if err := raw.SetReadDeadline(now.Add(s.ReadTimeout())); err != nil {
 				log.Warnf("failed to set read deadline: %+v", err)
 			}
-			if err := conn.SetWriteDeadline(now.Add(s.stopWriteTimeout())); err != nil {
+			deadline := now.Add(s.stopWriteTimeout())
+			if tcp, ok := conn.(*gettyTCPConn); ok {
+				tcp.stopWriteDeadline.Store(deadline.UnixNano())
+			}
+			if err := raw.SetWriteDeadline(deadline); err != nil {
 				log.Warnf("failed to set write deadline: %+v", err)
 			}
 		}

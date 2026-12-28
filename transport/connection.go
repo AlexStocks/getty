@@ -198,13 +198,13 @@ func (c *gettyConn) relatedSession() Session {
 }
 
 func (c *gettyConn) abortStream(conn net.Conn, err error) {
-	first := c.streamErr.CompareAndSwap(nil, err)
+	if !c.streamErr.CompareAndSwap(nil, err) {
+		return
+	}
 	if ss := c.relatedSession(); ss != nil {
 		ss.Close()
 	}
-	if first {
-		closeTransport(conn)
-	}
+	closeTransport(conn)
 }
 
 // SetReadTimeout Pls do not set read deadline for websocket connection. AlexStocks 20180310
@@ -259,7 +259,8 @@ type gettyTCPConn struct {
 	conn          net.Conn // immutable after construction, closed via closeOnce
 	closeOnce     sync.Once
 	// rawWriteMu keeps the next write behind the previous write's error handling.
-	rawWriteMu sync.Mutex
+	rawWriteMu        sync.Mutex
+	stopWriteDeadline atomic.Int64
 	// codecBroken is set once a codec read/write failed in the middle of the
 	// stream. Written by the read goroutine and read by writer goroutines, so
 	// it has to be atomic. Once set, recv/Send fail fast: touching the codec
@@ -767,14 +768,18 @@ func (t *gettyTCPConn) beginSend() (io.Writer, bool) {
 // read loop matches on to detect a clean peer shutdown. Those need no latch:
 // flate/snappy record the failure internally and emit nothing more, every
 // further Read/Write just returns it again.
-func (t *gettyTCPConn) codecIOError(err error) error {
+func (t *gettyTCPConn) codecIOError(err error, writing bool) error {
 	if err == nil || !t.codecEnabled || !isTimeoutError(err) {
 		return perrors.WithStack(err)
 	}
 
 	t.codecBroken.Store(true)
 	err = perrors.Wrapf(ErrCodecStreamBroken, "codec stream stalled: %v", err)
-	t.abortStream(t.conn, err)
+	if writing {
+		t.abortStream(t.conn, err)
+	} else if t.streamErr.CompareAndSwap(nil, err) {
+		closeTransport(t.conn)
+	}
 	return err
 }
 
@@ -800,7 +805,7 @@ func (t *gettyTCPConn) codecReadError(err error) error {
 	if isTimeoutError(err) && t.sessionClosing() {
 		return perrors.WithStack(err)
 	}
-	return t.codecIOError(err)
+	return t.codecIOError(err, false)
 }
 
 func (t *gettyTCPConn) sessionClosing() bool {
@@ -906,7 +911,7 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 	if !codecEnabled {
 		t.rawWriteMu.Lock()
 		defer t.rawWriteMu.Unlock()
-		if t.streamErr.Load() != nil {
+		if t.streamErr.Load() != nil || t.stopWriteDeadline.Load() != 0 {
 			return 0, ErrSessionClosed
 		}
 	}
@@ -923,7 +928,7 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 		if countPkg {
 			t.writePkgNum.Add(uint64(packets))
 		}
-	} else if !codecEnabled {
+	} else if !codecEnabled && !t.isShutdownWriteError(err) {
 		partial := pkg.continuation || n > 0
 		_, isTLS := t.conn.(*tls.Conn)
 		if partial || (attempted && (isTLS || isTimeoutError(err))) {
@@ -934,7 +939,16 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 		log.Debugf("localAddr: %s, remoteAddr:%s, length:%d, err:%v",
 			t.conn.LocalAddr(), t.conn.RemoteAddr(), n, err)
 	}
-	return n, t.codecIOError(err)
+	return n, t.codecIOError(err, true)
+}
+
+func (t *gettyTCPConn) isShutdownWriteError(err error) bool {
+	deadline := t.stopWriteDeadline.Load()
+	if deadline == 0 {
+		return false
+	}
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
+		(isTimeoutError(err) && time.Now().UnixNano() >= deadline)
 }
 
 func supportsTCPVectorWrite(conn net.Conn) bool {
