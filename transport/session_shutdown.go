@@ -58,9 +58,11 @@ func (s *session) shutdownError(err error) error {
 	s.lock.RLock()
 	conn := s.Connection
 	s.lock.RUnlock()
-	if tcp, ok := conn.(*gettyTCPConn); ok && err != nil && tcp.streamErr.Load() == nil {
+	if tcp, ok := conn.(*gettyTCPConn); ok && tcp.streamErr.Load() == nil {
 		if !tcp.rawWriteMu.TryLock() {
-			closeTransport(tcp.conn)
+			if err != nil {
+				closeTransport(tcp.conn)
+			}
 			tcp.rawWriteMu.Lock()
 		}
 		tcp.rawWriteMu.Unlock()
@@ -105,8 +107,8 @@ func (s *session) stopGeneration(once *sync.Once, generation *lc.Lifecycle) {
 				log.Warnf("failed to set read deadline: %+v", err)
 			}
 			deadline := now.Add(s.stopWriteTimeout())
-			if tcp, ok := conn.(*gettyTCPConn); ok {
-				tcp.stopWriteDeadline.Store(deadline.UnixNano())
+			if base := gettyConnOf(conn); base != nil {
+				base.stopWriteDeadline.Store(deadline.UnixNano())
 			}
 			if err := raw.SetWriteDeadline(deadline); err != nil {
 				log.Warnf("failed to set write deadline: %+v", err)

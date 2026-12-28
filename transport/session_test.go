@@ -1392,13 +1392,30 @@ func TestCodecStallDeliversDecodedPacket(t *testing.T) {
 }
 
 func TestTCPCloseWriteDeadlineIsNotSessionError(t *testing.T) {
+	t.Run("raw", func(t *testing.T) {
+		checkTCPCloseWriteDeadline(t, nil)
+	})
+	for _, test := range codecStallCases {
+		t.Run(test.name, func(t *testing.T) {
+			checkTCPCloseWriteDeadline(t, &test.compress)
+		})
+	}
+}
+
+func checkTCPCloseWriteDeadline(t *testing.T, compress *CompressType) {
+	t.Helper()
 	local, peer := net.Pipe()
 	t.Cleanup(func() { _ = local.Close(); _ = peer.Close() })
 	conn := &batchBlockingConn{Conn: local, entered: make(chan struct{}, 1)}
 	reading := make(chan struct{}, 1)
 	ss := newTCPSession(&handshakeReadConn{Conn: conn, read: reading}, nil).(*session)
+	tcp := ss.Connection.(*gettyTCPConn)
 	ss.SetWriteTimeout(20 * time.Millisecond)
 	ss.SetReadTimeout(200 * time.Millisecond)
+	if compress != nil {
+		ss.SetCompressType(*compress)
+		ss.SetReadTimeout(time.Hour)
+	}
 	ss.SetPkgHandler(wholeBufferReadWriter{})
 	listener := &readerLengthEventListener{}
 	ss.SetEventListener(listener)
@@ -1413,10 +1430,20 @@ func TestTCPCloseWriteDeadlineIsNotSessionError(t *testing.T) {
 	}()
 	awaitBatchTest(t, conn.entered)
 	ss.Close()
-	if err := awaitBatchTest(t, result); !isTimeoutError(err) {
+	err := awaitBatchTest(t, result)
+	if compress != nil {
+		assertCodecStreamBroken(t, err)
+		if !tcp.codecBroken.Load() {
+			t.Fatal("codec still available for flushing after interrupted write")
+		}
+		requirePeerEOF(t, peer)
+	} else if !isTimeoutError(err) {
 		t.Fatalf("WritePkg error = %v, want shutdown timeout", err)
 	}
 	waitSessionGoroutines(t, ss)
+	if cause := tcp.streamErr.Load(); cause != nil {
+		t.Errorf("local Close recorded a stream error: %v", cause)
+	}
 	if len(listener.errors) != 0 {
 		t.Fatalf("OnError calls during local Close = %v", listener.errors)
 	}
@@ -1427,8 +1454,18 @@ type failedReadWriteConn struct{ prefixThenFailNetConn }
 func (*failedReadWriteConn) Read([]byte) (int, error) { return 0, errTestReadFailure }
 
 func TestTCPShutdownPreservesConcurrentWriteError(t *testing.T) {
-	raw := &failedReadWriteConn{}
-	raw.prefix = 1
+	t.Run("read failure", func(t *testing.T) {
+		raw := &failedReadWriteConn{}
+		raw.prefix = 1
+		checkTCPShutdownWriteError(t, raw)
+	})
+	t.Run("EOF", func(t *testing.T) {
+		checkTCPShutdownWriteError(t, &prefixThenFailNetConn{prefix: 1})
+	})
+}
+
+func checkTCPShutdownWriteError(t *testing.T, raw net.Conn) {
+	t.Helper()
 	gated := &gatedWriteConn{Conn: raw}
 	gated.arm()
 	release := sync.OnceFunc(gated.releaseFirst)
@@ -1750,6 +1787,44 @@ func TestWSWriteTimeoutClosesSession(t *testing.T) {
 	if n, err := ss.Send([]byte("next")); n != 0 || !errors.Is(err, ErrSessionClosed) {
 		t.Fatalf("Send after shutdown = (%d, %v), want (0, ErrSessionClosed)", n, err)
 	}
+}
+
+func TestWSCloseWriteDeadlineIsNotSessionError(t *testing.T) {
+	ss, gated, peer := newGatedWSPair(t)
+	reading := make(chan struct{}, 1)
+	gated.Conn = &handshakeReadConn{Conn: gated.Conn, read: reading}
+	conn := ss.Connection.(*gettyWSConn)
+	listener := &readerLengthEventListener{}
+	ss.SetEventListener(listener)
+	ss.SetPkgHandler(wholeBufferReadWriter{})
+	ss.SetReadTimeout(time.Hour)
+	ss.SetWriteTimeout(time.Nanosecond)
+	if err := ss.run(); err != nil {
+		t.Fatal(err)
+	}
+	awaitBatchTest(t, reading)
+	gated.arm()
+	release := sync.OnceFunc(gated.releaseFirst)
+	defer release()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := ss.WritePkg([]byte("hello"), time.Minute)
+		result <- err
+	}()
+	gated.waitEntered(t)
+	ss.Close()
+	release()
+	if err := awaitBatchTest(t, result); !isTimeoutError(err) {
+		t.Fatalf("WritePkg error = %v, want shutdown timeout", err)
+	}
+	waitSessionGoroutines(t, ss)
+	if cause := conn.streamErr.Load(); cause != nil {
+		t.Errorf("local Close recorded a stream error: %v", cause)
+	}
+	if len(listener.errors) != 0 {
+		t.Fatalf("OnError calls during local Close = %v", listener.errors)
+	}
+	requirePeerEOF(t, peer.UnderlyingConn())
 }
 
 // Regression test for the ws batch lock: WriteBytesArray sends one message per

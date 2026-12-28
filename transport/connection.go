@@ -145,7 +145,10 @@ type gettyConn struct {
 	peer          string           // peer address
 	configMu      sync.Mutex       // guards ss and UDP compression configuration only
 	ss            Session
-	streamErr     uatomic.Error
+
+	streamErr         uatomic.Error
+	stopWriteDeadline atomic.Int64
+	shutdownAbort     atomic.Bool
 }
 
 func (c *gettyConn) ID() uint32 {
@@ -207,6 +210,21 @@ func (c *gettyConn) abortStream(conn net.Conn, err error) {
 	closeTransport(conn)
 }
 
+func (c *gettyConn) abortDuringShutdown(conn net.Conn) {
+	if c.shutdownAbort.CompareAndSwap(false, true) {
+		closeTransport(conn)
+	}
+}
+
+func (c *gettyConn) isShutdownWriteError(err error) bool {
+	deadline := c.stopWriteDeadline.Load()
+	if deadline == 0 {
+		return false
+	}
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
+		(isTimeoutError(err) && time.Now().UnixNano() >= deadline)
+}
+
 // SetReadTimeout Pls do not set read deadline for websocket connection. AlexStocks 20180310
 // gorilla/websocket/conn.go:NextReader will always fail when got a timeout error.
 //
@@ -259,8 +277,7 @@ type gettyTCPConn struct {
 	conn          net.Conn // immutable after construction, closed via closeOnce
 	closeOnce     sync.Once
 	// rawWriteMu keeps the next write behind the previous write's error handling.
-	rawWriteMu        sync.Mutex
-	stopWriteDeadline atomic.Int64
+	rawWriteMu sync.Mutex
 	// codecBroken is set once a codec read/write failed in the middle of the
 	// stream. Written by the read goroutine and read by writer goroutines, so
 	// it has to be atomic. Once set, recv/Send fail fast: touching the codec
@@ -775,7 +792,9 @@ func (t *gettyTCPConn) codecIOError(err error, writing bool) error {
 
 	t.codecBroken.Store(true)
 	err = perrors.Wrapf(ErrCodecStreamBroken, "codec stream stalled: %v", err)
-	if writing {
+	if writing && (t.closing.Load() || t.stopWriteDeadline.Load() != 0) {
+		t.abortDuringShutdown(t.conn)
+	} else if writing {
 		t.abortStream(t.conn, err)
 	} else if t.streamErr.CompareAndSwap(nil, err) {
 		closeTransport(t.conn)
@@ -940,15 +959,6 @@ func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
 			t.conn.LocalAddr(), t.conn.RemoteAddr(), n, err)
 	}
 	return n, t.codecIOError(err, true)
-}
-
-func (t *gettyTCPConn) isShutdownWriteError(err error) bool {
-	deadline := t.stopWriteDeadline.Load()
-	if deadline == 0 {
-		return false
-	}
-	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
-		(isTimeoutError(err) && time.Now().UnixNano() >= deadline)
 }
 
 func supportsTCPVectorWrite(conn net.Conn) bool {
@@ -1373,7 +1383,7 @@ func (w *gettyWSConn) CloseConn(waitSec int) {
 	if w.server != nil {
 		defer w.server.forgetWSConn(conn)
 	}
-	if w.streamErr.Load() != nil {
+	if w.streamErr.Load() != nil || w.shutdownAbort.Load() {
 		return
 	}
 	if err := w.threadSafeWriteMessage(websocket.CloseMessage, wsCloseMessage); err != nil {
@@ -1403,7 +1413,12 @@ func (w *gettyWSConn) threadSafeWriteMessage(messageType int, data []byte) (err 
 	defer func() {
 		w.writeLock.Unlock()
 		if err != nil && messageType != websocket.CloseMessage && !errors.Is(err, websocket.ErrCloseSent) {
-			w.abortStream(w.conn.UnderlyingConn(), err)
+			conn := w.conn.UnderlyingConn()
+			if w.isShutdownWriteError(err) {
+				w.abortDuringShutdown(conn)
+			} else {
+				w.abortStream(conn, err)
+			}
 		}
 	}()
 	w.streamStarted.Store(true)
