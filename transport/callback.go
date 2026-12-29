@@ -20,6 +20,7 @@ package getty
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 )
 
 import (
@@ -144,14 +145,26 @@ func (t *callbacks) Remove(handler, key any) {
 // Invoke executes all registered callback functions in the linked list
 // Executes each callback in the order they were added
 // Note: If a callback function is nil, it will be skipped
-// If a callback panics, it will be handled by the outer caller's panic recovery
+// A panic is recovered and logged for each callback so later callbacks still run
 func (t *callbacks) Invoke() {
 	// Traverse the entire linked list starting from the head node
 	for callback := t.first; callback != nil; callback = callback.next {
 		// Ensure callback function is not nil before executing
-		if callback.call != nil {
-			callback.call()
+		if callback.call == nil {
+			continue
 		}
+
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					const size = 64 << 10
+					rBuf := make([]byte, size)
+					rBuf = rBuf[:runtime.Stack(rBuf, false)]
+					log.Errorf("[callbacks.Invoke] panic: err=%v\n%s", r, rBuf)
+				}
+			}()
+			callback.call()
+		}()
 	}
 }
 
