@@ -97,6 +97,7 @@ Here's a simplified TCP server example demonstrating Getty framework's core usag
 package main
 
 import (
+    "bytes"
     "fmt"
     "log"
     "time"
@@ -123,8 +124,11 @@ func (h *EchoPackageHandler) Read(session getty.Session, data []byte) (interface
         return nil, 0, nil // Incomplete packet, wait for more data
     }
     
-    // 4. Return parsed packet and bytes consumed
-    return data[4:4+length], 4 + length, nil
+    // 4. Return parsed packet and bytes consumed.
+    // Copy the payload. data belongs to the read buffer and is reused for the
+    // next frame, while this example dispatches OnMessage through a task pool,
+    // so the callback can run after that reuse.
+    return bytes.Clone(data[4 : 4+length]), 4 + length, nil
 }
 
 // Serialize: convert application packets to network byte stream
