@@ -59,13 +59,13 @@ func (s *session) shutdownError(err error) error {
 	conn := s.Connection
 	s.lock.RUnlock()
 	if tcp, ok := conn.(*gettyTCPConn); ok && tcp.streamErr.Load() == nil {
-		if !tcp.rawWriteMu.TryLock() {
+		if !tcp.writeMu.TryLock() {
 			if err != nil {
 				closeTransport(tcp.conn)
 			}
-			tcp.rawWriteMu.Lock()
+			tcp.writeMu.Lock()
 		}
-		tcp.rawWriteMu.Unlock()
+		tcp.writeMu.Unlock()
 	}
 	if base := gettyConnOf(conn); base != nil {
 		if cause := base.streamErr.Load(); cause != nil {

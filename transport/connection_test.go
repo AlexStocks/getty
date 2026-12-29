@@ -667,6 +667,79 @@ func TestCodecSendTimeoutBeforeWriteDeadline(t *testing.T) {
 	}
 }
 
+func TestTCPShutdownDuringWriteDeadline(test *testing.T) {
+	raw := &batchLockTestConn{}
+	ss := newTCPSession(raw, nil).(*session)
+	ss.SetPkgHandler(wholeBufferReadWriter{})
+	listener := &readerLengthEventListener{}
+	ss.SetEventListener(listener)
+	ss.SetWriteTimeout(20 * time.Millisecond)
+	var first atomic.Bool
+	raw.checkLock = func(operation string) {
+		if operation == "SetWriteDeadline" && first.CompareAndSwap(false, true) {
+			if err := ss.run(); err != nil {
+				test.Fatal(err)
+			}
+			awaitBatchTest(test, ss.done)
+		}
+	}
+	_, sent, err := ss.WritePkg([]byte("hello"), time.Minute)
+	waitSessionGoroutines(test, ss)
+	if sent != 0 || !errors.Is(err, ErrSessionClosed) || len(raw.writes) != 0 {
+		test.Fatalf("sent = %d, err = %v, writes = %v, want ErrSessionClosed without writing", sent, err, raw.writes)
+	}
+	if len(listener.errors) != 0 {
+		test.Fatalf("OnError after EOF = %v", listener.errors)
+	}
+}
+
+type pausedCodecWriter struct {
+	io.Writer
+	returned chan struct{}
+	resume   chan struct{}
+}
+
+func (writer *pausedCodecWriter) Write(payload []byte) (int, error) {
+	count, err := writer.Writer.Write(payload)
+	close(writer.returned)
+	<-writer.resume
+	return count, err
+}
+
+func TestCodecWriteTimeoutPrecedesShutdown(test *testing.T) {
+	for _, codec := range codecStallCases {
+		test.Run(codec.name, func(test *testing.T) {
+			local, peer := net.Pipe()
+			test.Cleanup(func() { _ = local.Close(); _ = peer.Close() })
+			ss := newTCPSession(local, nil).(*session)
+			ss.SetCompressType(codec.compress)
+			conn := ss.Connection.(*gettyTCPConn)
+			conn.codecStallTimeout = 20 * time.Millisecond
+			writer := &pausedCodecWriter{Writer: conn.writer, returned: make(chan struct{}), resume: make(chan struct{})}
+			conn.writer = writer
+			resume := sync.OnceFunc(func() { close(writer.resume) })
+			defer resume()
+			listener := &readerLengthEventListener{}
+			ss.SetEventListener(listener)
+			result := make(chan error, 1)
+			go func() {
+				_, err := ss.Send([]byte("hello"))
+				result <- err
+			}()
+			awaitBatchTest(test, writer.returned)
+			ss.grNum.Add(1)
+			ss.grWG.Go(func() { ss.shutdown(nil) })
+			awaitBatchTest(test, ss.done)
+			resume()
+			assertCodecStreamBroken(test, awaitBatchTest(test, result))
+			waitSessionGoroutines(test, ss)
+			if len(listener.errors) != 1 || !errors.Is(listener.errors[0], ErrCodecStreamBroken) {
+				test.Fatalf("OnError calls = %v, want one codec timeout", listener.errors)
+			}
+		})
+	}
+}
+
 // TestCodecRecvIdleThenResume is the regression guard for the deadline value: a
 // codec stream must survive an idle period of many read timeouts. The read
 // timeout is a poll interval (session.handleTCPPackage retries it), so arming it

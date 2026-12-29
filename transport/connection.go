@@ -221,7 +221,7 @@ func (c *gettyConn) isShutdownWriteError(err error) bool {
 	if deadline == 0 {
 		return false
 	}
-	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
+	return errors.Is(err, ErrSessionClosed) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
 		(isTimeoutError(err) && time.Now().UnixNano() >= deadline)
 }
 
@@ -276,8 +276,7 @@ type gettyTCPConn struct {
 	writer        io.Writer
 	conn          net.Conn // immutable after construction, closed via closeOnce
 	closeOnce     sync.Once
-	// rawWriteMu keeps the next write behind the previous write's error handling.
-	rawWriteMu sync.Mutex
+	writeMu       sync.Mutex
 	// codecBroken is set once a codec read/write failed in the middle of the
 	// stream. Written by the read goroutine and read by writer goroutines, so
 	// it has to be atomic. Once set, recv/Send fail fast: touching the codec
@@ -678,29 +677,32 @@ type codecPollingWriter struct {
 	t *gettyTCPConn
 }
 
+func (w *codecPollingWriter) interrupted(err error) error {
+	w.t.codecBroken.Store(true)
+	w.t.abortDuringShutdown(w.t.conn)
+	return perrors.Wrapf(ErrCodecStreamBroken, "codec write interrupted: %v", err)
+}
+
 func (w *codecPollingWriter) Write(p []byte) (int, error) {
 	t := w.t
 	written := 0
 	lastProgress := time.Now()
 	for written < len(p) {
-		var deadline time.Time
-		if timeout := t.WriteTimeout(); timeout > 0 {
+		timeout := t.WriteTimeout()
+		if stall := t.codecStallTimeout; timeout > 0 && stall > 0 {
 			// the poll must wake up no later than the stall deadline, otherwise
 			// a wTimeout larger than codecStallTimeout would delay stall
 			// detection by up to a whole poll interval.
-			if stall := t.codecStallTimeout; stall > 0 {
-				if remaining := stall - time.Since(lastProgress); remaining < timeout {
-					timeout = max(remaining, time.Millisecond)
-				}
+			if remaining := stall - time.Since(lastProgress); remaining < timeout {
+				timeout = max(remaining, time.Millisecond)
 			}
-			// Set Deadline every time, since golang has fixed the performance issue
-			// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
-			currentTime := time.Now()
-			deadline = currentTime.Add(timeout)
-			if err := t.conn.SetWriteDeadline(deadline); err != nil {
-				return written, err
+		}
+		deadline, err := t.armWriteDeadline(timeout)
+		if err != nil {
+			if errors.Is(err, ErrSessionClosed) || (t.isShutdownWriteError(err) && isTimeoutError(err)) {
+				return written, w.interrupted(err)
 			}
-			t.wLastDeadline.Store(currentTime.UnixNano())
+			return written, err
 		}
 
 		n, err := t.conn.Write(p[written:])
@@ -711,25 +713,34 @@ func (w *codecPollingWriter) Write(p []byte) (int, error) {
 		if err == nil {
 			continue
 		}
-		if _, isTLS := t.conn.(*tls.Conn); isTLS || !isTimeoutError(err) {
+		returned := time.Now()
+		stopDeadline := t.stopWriteDeadline.Load()
+		closing := t.closing.Load()
+		if !isTimeoutError(err) {
+			return written, err
+		}
+		if closing || (stopDeadline != 0 && returned.UnixNano() >= stopDeadline) {
+			return written, w.interrupted(err)
+		}
+		if _, isTLS := t.conn.(*tls.Conn); isTLS {
 			return written, err
 		}
 		// 包装连接可能隐藏 TLS 类型。新期限尚未到达就再次返回零字节超时，
 		// 表明此次超时并非由本轮期限触发，继续轮询可能导致空转。
 		// 未设置写期限时 deadline 为零，不使用此时间判断。
-		if n == 0 && time.Now().Before(deadline) {
+		if n == 0 && returned.Before(deadline) {
 			return written, err
 		}
-		if t.codecBroken.Load() || t.closing.Load() || t.sessionClosing() {
-			// on shutdown the write is abandoned mid-block; the connection is
-			// being torn down anyway, and latching codecBroken here also stops
-			// CloseConn from flushing the half-written snappy stream.
-			return written, err
-		}
-		if stall := t.codecStallTimeout; stall > 0 && time.Since(lastProgress) >= stall {
+		if stall := t.codecStallTimeout; stall > 0 && returned.Sub(lastProgress) >= stall {
 			// the peer accepted nothing for a whole stall window: it stopped
 			// reading for good, surface the timeout and break the stream.
 			return written, err
+		}
+		if t.codecBroken.Load() {
+			return written, err
+		}
+		if stopDeadline != 0 || t.sessionClosing() {
+			return written, w.interrupted(err)
 		}
 		// slow but progressing peer: absorb the timeout and keep writing.
 	}
@@ -792,9 +803,7 @@ func (t *gettyTCPConn) codecIOError(err error, writing bool) error {
 
 	t.codecBroken.Store(true)
 	err = perrors.Wrapf(ErrCodecStreamBroken, "codec stream stalled: %v", err)
-	if writing && (t.closing.Load() || t.stopWriteDeadline.Load() != 0) {
-		t.abortDuringShutdown(t.conn)
-	} else if writing {
+	if writing {
 		t.abortStream(t.conn, err)
 	} else if t.streamErr.CompareAndSwap(nil, err) {
 		closeTransport(t.conn)
@@ -922,18 +931,16 @@ func (t *gettyTCPConn) Send(pkg any) (int, error) {
 }
 
 func (t *gettyTCPConn) send(pkg tcpWrite, countPkg bool) (int, error) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	if t.codecBroken.Load() {
 		return 0, perrors.WithStack(ErrCodecStreamBroken)
 	}
+	if t.streamErr.Load() != nil || t.stopWriteDeadline.Load() != 0 {
+		return 0, ErrSessionClosed
+	}
 
 	writer, codecEnabled := t.beginSend()
-	if !codecEnabled {
-		t.rawWriteMu.Lock()
-		defer t.rawWriteMu.Unlock()
-		if t.streamErr.Load() != nil || t.stopWriteDeadline.Load() != 0 {
-			return 0, ErrSessionClosed
-		}
-	}
 	n, attempted, err := t.writePackage(pkg, writer, codecEnabled)
 	if !attempted && err == nil {
 		return 0, perrors.Errorf("illegal @pkg{%#v} type", pkg.other)
@@ -966,17 +973,29 @@ func supportsTCPVectorWrite(conn net.Conn) bool {
 	return tcpHasVectorWrite && directTCP
 }
 
+func (t *gettyTCPConn) armWriteDeadline(timeout time.Duration) (time.Time, error) {
+	var deadline time.Time
+	if timeout > 0 {
+		now := time.Now()
+		deadline = now.Add(timeout)
+		if err := t.conn.SetWriteDeadline(deadline); err != nil {
+			return time.Time{}, err
+		}
+		t.wLastDeadline.Store(now.UnixNano())
+	}
+	if t.stopWriteDeadline.Load() != 0 && !t.closing.Load() {
+		return time.Time{}, ErrSessionClosed
+	}
+	return deadline, nil
+}
+
 // writePackage distinguishes an attempted write from a deadline failure or
 // an unsupported package type.
 func (t *gettyTCPConn) writePackage(pkg tcpWrite, writer io.Writer, codecEnabled bool) (n int, attempted bool, err error) {
 	if !codecEnabled {
 		// A codec stream manages its deadlines in codecPollingWriter.
-		if timeout := t.WriteTimeout(); timeout > 0 {
-			now := time.Now()
-			if err := t.conn.SetWriteDeadline(now.Add(timeout)); err != nil {
-				return 0, false, err
-			}
-			t.wLastDeadline.Store(now.UnixNano())
+		if _, err := t.armWriteDeadline(t.WriteTimeout()); err != nil {
+			return 0, false, err
 		}
 	}
 

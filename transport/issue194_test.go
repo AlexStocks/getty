@@ -80,7 +80,7 @@ func TestTCPBatchAndSingleUseFallbackLock(t *testing.T) {
 		t.Run(entry, func(t *testing.T) {
 			conn := &batchLockTestConn{}
 			ss := newTCPSession(conn, nil).(*session)
-			mu := &ss.Connection.(*gettyTCPConn).rawWriteMu
+			mu := &ss.Connection.(*gettyTCPConn).writeMu
 			// Each call is the only possible lock owner. Inspect the lock at
 			// the actual transport calls without relying on scheduling.
 			conn.checkLock = func(operation string) {
