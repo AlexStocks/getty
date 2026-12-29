@@ -81,3 +81,46 @@ func TestMissingUDPConfigStopsEndpoint(t *testing.T) {
 		t.Fatalf("expected closed socket, got %v", err)
 	}
 }
+
+// Regression test for #266: a TCP or UDP session without a Reader passes the
+// startup checks, and the read goroutine used to format s.name and the whole
+// connection without a lock. Keep changing both while it reports the missing
+// Reader. The race detector (make test-race) does the checking.
+func TestMissingReaderReportDoesNotRace(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			var s *session
+			if network == "tcp" {
+				s = newTCPSession(&eofDataNetConn{}, newServer(TCP_SERVER)).(*session)
+			} else {
+				conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				s = newUDPSession(conn, newServer(UDP_ENDPOINT)).(*session)
+			}
+			closed := make(chan struct{})
+			s.SetWriter(resetContractCodec{})
+			s.SetEventListener(&resetContractListener{target: "close", hook: func(Session) { close(closed) }})
+
+			if err := s.run(); err != nil {
+				t.Fatal(err)
+			}
+			timeout := time.After(5 * time.Second)
+			for {
+				select {
+				case <-closed:
+					if !s.IsClosed() {
+						t.Fatal("session without a reader is still open")
+					}
+					return
+				case <-timeout:
+					t.Fatal("session without a reader did not close")
+				default:
+					s.SetName("renamed")
+					s.UpdateActive()
+				}
+			}
+		})
+	}
+}
