@@ -55,6 +55,12 @@ type Reader interface {
 	// The return value is (nil, pkgLen, nil) as case 3.
 	// The return value is (pkg, pkgLen, nil) as case 4.
 	// The handleTcpPackage may invoke func Read many times as case 5.
+	//
+	// The input slice is only valid until Read returns. TCP and UDP both reuse
+	// the underlying buffer for the next frame, and a task pool can run the
+	// OnMessage callback after that reuse. Copy any part of the input, including
+	// nested fields, that the returned value still points at. A decoder that
+	// already owns its data does not need another copy.
 	Read(Session, []byte) (any, int, error)
 }
 

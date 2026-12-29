@@ -97,6 +97,7 @@ Getty 框架采用分层架构设计，从上到下分为应用层、Getty 核�
 package main
 
 import (
+    "bytes"
     "fmt"
     "log"
     "time"
@@ -123,8 +124,10 @@ func (h *EchoPackageHandler) Read(session getty.Session, data []byte) (interface
         return nil, 0, nil // 数据包不完整，等待更多数据
     }
     
-    // 4. 返回解析出的数据包和消费的字节数
-    return data[4:4+length], 4 + length, nil
+    // 4. 返回解析出的数据包和消费的字节数。
+    // 复制负载。data 属于读缓冲区，下一帧会复用它；本示例又通过任务池异步分发
+    // OnMessage，回调可能在复用之后才执行。
+    return bytes.Clone(data[4 : 4+length]), 4 + length, nil
 }
 
 // 封包：将应用层数据包序列化为网络字节流
