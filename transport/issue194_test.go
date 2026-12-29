@@ -80,7 +80,7 @@ func TestTCPBatchAndSingleUseFallbackLock(t *testing.T) {
 		t.Run(entry, func(t *testing.T) {
 			conn := &batchLockTestConn{}
 			ss := newTCPSession(conn, nil).(*session)
-			mu := &ss.Connection.(*gettyTCPConn).rawWriteMu
+			mu := &ss.Connection.(*gettyTCPConn).writeMu
 			// Each call is the only possible lock owner. Inspect the lock at
 			// the actual transport calls without relying on scheduling.
 			conn.checkLock = func(operation string) {
@@ -274,11 +274,14 @@ func TestTCPBatchErrorReleasesWriter(t *testing.T) {
 	if conn.writeBytes.Load() != 0 || conn.writePkgNum.Load() != 0 {
 		t.Fatal("failed batch advanced send statistics")
 	}
+	if !ss.IsClosed() {
+		t.Fatal("session still open after a partial batch write")
+	}
 	result := make(chan error, 1)
 	go func() {
-		n, err := ss.WriteBytesArray(batch...)
-		if n != 6 || err != nil {
-			result <- fmt.Errorf("reused batch = (%d, %v), want (6, nil)", n, err)
+		n, err := conn.Send(batch)
+		if n != 0 || !errors.Is(err, ErrSessionClosed) {
+			result <- fmt.Errorf("send after partial write = (%d, %v), want (0, ErrSessionClosed)", n, err)
 			return
 		}
 		result <- nil
@@ -286,11 +289,15 @@ func TestTCPBatchErrorReleasesWriter(t *testing.T) {
 	if err := awaitBatchTest(t, result); err != nil {
 		t.Fatal(err)
 	}
+	fresh := newGettyTCPConn(&timeoutAccessorNetConn{})
+	if n, err := newSession(nil, fresh).WriteBytesArray(batch...); n != 6 || err != nil {
+		t.Fatalf("reused batch = (%d, %v), want (6, nil)", n, err)
+	}
 	if got := string(bytes.Join(batch, nil)); got != "abcdef" {
 		t.Fatalf("caller's batch changed to %q", got)
 	}
-	if conn.writeBytes.Load() != 6 || conn.writePkgNum.Load() != 2 {
-		t.Fatalf("send statistics: bytes=%d packages=%d", conn.writeBytes.Load(), conn.writePkgNum.Load())
+	if fresh.writeBytes.Load() != 6 || fresh.writePkgNum.Load() != 2 {
+		t.Fatalf("send statistics: bytes=%d packages=%d", fresh.writeBytes.Load(), fresh.writePkgNum.Load())
 	}
 }
 

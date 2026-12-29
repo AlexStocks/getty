@@ -86,6 +86,7 @@ func TestWriteBytesLargePayloadPartialFailureCounters(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Equal(t, maxPacketLen, n)
+	assert.True(t, ss.IsClosed())
 	assert.Equal(t, uint64(maxPacketLen), ss.gettyConn().writeBytes.Load())
 	assert.Equal(t, uint64(0), ss.gettyConn().writePkgNum.Load())
 }

@@ -495,6 +495,7 @@ func TestCodecSendStalledPeerBreaksStream(t *testing.T) {
 			})
 
 			client := newGettyTCPConn(clientRaw)
+			ss := newSession(nil, client)
 			client.SetWriteTimeout(50 * time.Millisecond)
 			client.SetCompressType(test.compress)
 			// zero write progress for this long means the peer stopped reading
@@ -502,7 +503,7 @@ func TestCodecSendStalledPeerBreaksStream(t *testing.T) {
 
 			sendErr := make(chan error, 1)
 			go func() {
-				_, err := client.Send([]byte("peer never reads this"))
+				_, err := ss.Send([]byte("peer never reads this"))
 				sendErr <- err
 			}()
 
@@ -513,6 +514,9 @@ func TestCodecSendStalledPeerBreaksStream(t *testing.T) {
 				t.Fatal("Send never returned: the write deadline did not reach the socket")
 			}
 			assertCodecStreamBroken(t, err)
+			if !ss.IsClosed() {
+				t.Fatal("session still open after codec write timeout")
+			}
 			if !client.codecBroken.Load() {
 				t.Fatal("connection was not latched as broken")
 			}
@@ -568,13 +572,51 @@ func (c *codecWriteTimeoutConn) Write(payload []byte) (int, error) {
 	return 0, os.ErrDeadlineExceeded
 }
 
-func TestCodecSendTLSWriteTimeout(t *testing.T) {
+func newTLSWriteTestConn(t *testing.T) (*tls.Conn, *codecWriteTimeoutConn) {
+	t.Helper()
 	ca := newTestCertificateAuthority(t)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.cert)
-	clientConfig := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"}
-	serverConfig := &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "server", true)}}
+	raw, peer := net.Pipe()
+	t.Cleanup(func() { _ = raw.Close(); _ = peer.Close() })
+	transport := &codecWriteTimeoutConn{Conn: raw}
+	client := tls.Client(transport, &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"})
+	server := tls.Server(peer, &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "server", true)}})
+	handshake := make(chan error, 1)
+	go func() { handshake <- server.HandshakeContext(t.Context()) }()
+	if err := client.HandshakeContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-handshake; err != nil {
+		t.Fatal(err)
+	}
+	return client, transport
+}
 
+func TestSessionTLSWriteTimeout(t *testing.T) {
+	client, raw := newTLSWriteTestConn(t)
+	ss := newTCPSession(client, nil)
+	ss.SetWriter(wholeBufferReadWriter{})
+	if _, err := ss.Send("invalid package type"); err == nil || ss.IsClosed() {
+		t.Fatalf("invalid Send returned %v, closed=%v, want an error and an open session", err, ss.IsClosed())
+	}
+	payload := []byte("payload")
+	total, sent, err := ss.WritePkg(payload, 20*time.Millisecond)
+	if total != len(payload) || sent != 0 || !isTimeoutError(err) {
+		t.Fatalf("WritePkg = (%d, %d, %v), want (%d, 0, timeout)", total, sent, err, len(payload))
+	}
+	if !ss.IsClosed() {
+		t.Fatal("session still open after TLS write timeout")
+	}
+	if err := raw.SetDeadline(time.Now()); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("underlying connection after timeout: got %v, want closed pipe", err)
+	}
+	if n, err := ss.WriteBytes([]byte("next")); n != 0 || !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("WriteBytes after timeout = (%d, %v), want (0, ErrSessionClosed)", n, err)
+	}
+}
+
+func TestCodecSendTLSWriteTimeout(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		compress CompressType
@@ -587,25 +629,12 @@ func TestCodecSendTLSWriteTimeout(t *testing.T) {
 		{"snappy", CompressSnappy},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			raw, peer := net.Pipe()
-			defer func() { _ = raw.Close() }()
-			defer func() { _ = peer.Close() }()
-			injected := &codecWriteTimeoutConn{Conn: raw, waitForDeadline: true}
-			client := tls.Client(injected, clientConfig)
-			server := tls.Server(peer, serverConfig)
-			handshake := make(chan error, 1)
-			go func() { handshake <- server.HandshakeContext(t.Context()) }()
-			if err := client.HandshakeContext(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			if err := <-handshake; err != nil {
-				t.Fatal(err)
-			}
-
+			client, injected := newTLSWriteTestConn(t)
 			conn := newGettyTCPConn(client)
 			conn.SetWriteTimeout(time.Millisecond)
 			conn.SetCompressType(test.compress)
 			conn.codecStallTimeout = 0
+			injected.waitForDeadline = true
 			injected.injectTimeout = true
 			_, err := conn.Send([]byte("payload"))
 			assertCodecStreamBroken(t, err)
@@ -616,7 +645,7 @@ func TestCodecSendTLSWriteTimeout(t *testing.T) {
 			if injected.polls != 1 || injected.writes != 1 {
 				t.Fatalf("deadlines = %d, writes = %d, want one of each", injected.polls, injected.writes)
 			}
-			if err := raw.SetDeadline(time.Now()); !errors.Is(err, io.ErrClosedPipe) {
+			if err := injected.SetDeadline(time.Now()); !errors.Is(err, io.ErrClosedPipe) {
 				t.Fatalf("underlying connection after timeout: got %v, want closed pipe", err)
 			}
 		})
@@ -635,6 +664,79 @@ func TestCodecSendTimeoutBeforeWriteDeadline(t *testing.T) {
 	assertCodecStreamBroken(t, err)
 	if injected.polls != 1 {
 		t.Fatalf("deadlines = %d, want 1", injected.polls)
+	}
+}
+
+func TestTCPShutdownDuringWriteDeadline(test *testing.T) {
+	raw := &batchLockTestConn{}
+	ss := newTCPSession(raw, nil).(*session)
+	ss.SetPkgHandler(wholeBufferReadWriter{})
+	listener := &readerLengthEventListener{}
+	ss.SetEventListener(listener)
+	ss.SetWriteTimeout(20 * time.Millisecond)
+	var first atomic.Bool
+	raw.checkLock = func(operation string) {
+		if operation == "SetWriteDeadline" && first.CompareAndSwap(false, true) {
+			if err := ss.run(); err != nil {
+				test.Fatal(err)
+			}
+			awaitBatchTest(test, ss.done)
+		}
+	}
+	_, sent, err := ss.WritePkg([]byte("hello"), time.Minute)
+	waitSessionGoroutines(test, ss)
+	if sent != 0 || !errors.Is(err, ErrSessionClosed) || len(raw.writes) != 0 {
+		test.Fatalf("sent = %d, err = %v, writes = %v, want ErrSessionClosed without writing", sent, err, raw.writes)
+	}
+	if len(listener.errors) != 0 {
+		test.Fatalf("OnError after EOF = %v", listener.errors)
+	}
+}
+
+type pausedCodecWriter struct {
+	io.Writer
+	returned chan struct{}
+	resume   chan struct{}
+}
+
+func (writer *pausedCodecWriter) Write(payload []byte) (int, error) {
+	count, err := writer.Writer.Write(payload)
+	close(writer.returned)
+	<-writer.resume
+	return count, err
+}
+
+func TestCodecWriteTimeoutPrecedesShutdown(test *testing.T) {
+	for _, codec := range codecStallCases {
+		test.Run(codec.name, func(test *testing.T) {
+			local, peer := net.Pipe()
+			test.Cleanup(func() { _ = local.Close(); _ = peer.Close() })
+			ss := newTCPSession(local, nil).(*session)
+			ss.SetCompressType(codec.compress)
+			conn := ss.Connection.(*gettyTCPConn)
+			conn.codecStallTimeout = 20 * time.Millisecond
+			writer := &pausedCodecWriter{Writer: conn.writer, returned: make(chan struct{}), resume: make(chan struct{})}
+			conn.writer = writer
+			resume := sync.OnceFunc(func() { close(writer.resume) })
+			defer resume()
+			listener := &readerLengthEventListener{}
+			ss.SetEventListener(listener)
+			result := make(chan error, 1)
+			go func() {
+				_, err := ss.Send([]byte("hello"))
+				result <- err
+			}()
+			awaitBatchTest(test, writer.returned)
+			ss.grNum.Add(1)
+			ss.grWG.Go(func() { ss.shutdown(nil) })
+			awaitBatchTest(test, ss.done)
+			resume()
+			assertCodecStreamBroken(test, awaitBatchTest(test, result))
+			waitSessionGoroutines(test, ss)
+			if len(listener.errors) != 1 || !errors.Is(listener.errors[0], ErrCodecStreamBroken) {
+				test.Fatalf("OnError calls = %v, want one codec timeout", listener.errors)
+			}
+		})
 	}
 }
 
@@ -1215,38 +1317,31 @@ func TestConnectionSendBatchKeepsCallerBuffers(t *testing.T) {
 	}
 }
 
-// partialWriteNetConn writes the requested prefix and then fails, so
-// net.Buffers.WriteTo consumes only part of the batch.
-type partialWriteNetConn struct {
-	prefix int
-}
-
-func (c *partialWriteNetConn) Read([]byte) (int, error) { return 0, io.EOF }
-func (c *partialWriteNetConn) Write(p []byte) (int, error) {
-	n := c.prefix
-	if n > len(p) {
-		n = len(p)
-	}
-	return n, perrors.New("write failed after a prefix")
-}
-func (*partialWriteNetConn) Close() error                     { return nil }
-func (*partialWriteNetConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
-func (*partialWriteNetConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
-func (*partialWriteNetConn) SetDeadline(time.Time) error      { return nil }
-func (*partialWriteNetConn) SetReadDeadline(time.Time) error  { return nil }
-func (*partialWriteNetConn) SetWriteDeadline(time.Time) error { return nil }
-
 // TestBuffersScratchPoolDoesNotRetainPayloads pins that the pooled slice-of-slice
 // headers used by the batched write path are cleared before the entry goes back
 // to the pool. net.Buffers.consume nils only the headers it wrote, so after a
 // partial write the remaining slots still point at the caller's payloads, and a
 // pooled entry would keep them reachable.
 func TestBuffersScratchPoolDoesNotRetainPayloads(t *testing.T) {
-	conn := newGettyTCPConn(&partialWriteNetConn{prefix: 2})
-	pkgs := [][]byte{[]byte("first"), []byte("second"), []byte("third")}
-
-	if _, err := conn.Send(pkgs); err == nil {
-		t.Fatal("Send over a partially failing connection returned no error")
+	conn, peer := newTCPConnPair(t)
+	if !supportsTCPVectorWrite(conn.conn) {
+		t.Skip("TCP vector writes are unavailable on this platform")
+	}
+	if err := conn.conn.(*net.TCPConn).SetWriteBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	ss := newSession(nil, conn)
+	ss.SetWriteTimeout(100 * time.Millisecond)
+	payload := make([]byte, 1<<20)
+	n, err := ss.WriteBytesArray(payload[:16], payload[16:])
+	if n <= 0 || n >= len(payload) || !isTimeoutError(err) {
+		t.Fatalf("WriteBytesArray = (%d, %v), want partial write and timeout", n, err)
+	}
+	if !ss.IsClosed() {
+		t.Fatal("session still open after partial vector write")
 	}
 
 	scratch := buffersScratchPool.Get().(*[][]byte)

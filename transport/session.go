@@ -670,7 +670,7 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 	chunkedTCP := tcpConn != nil && leftPackageSize > maxPacketLen
 	sendChunk := func(chunk []byte) (int, error) {
 		if tcpConn != nil {
-			return tcpConn.send(tcpWrite{data: chunk, single: true}, !chunkedTCP)
+			return tcpConn.send(tcpWrite{data: chunk, single: true, continuation: writeSize > 0}, !chunkedTCP)
 		}
 		return conn.Send(chunk)
 	}
@@ -938,20 +938,17 @@ func (s *session) Send(pkg any) (int, error) {
 	s.lock.RLock()
 	conn, generation := s.Connection, s.lifecycle
 	s.lock.RUnlock()
-	if conn != nil {
-		if generation.Stopped() {
-			return 0, ErrSessionClosed
-		}
-		if _, ok := conn.(*gettyWSConn); ok {
-			if pkgBytes, ok := pkg.([]byte); ok {
-				if err := s.checkWebsocketPayload(len(pkgBytes)); err != nil {
-					return 0, perrors.WithStack(err)
-				}
+	if conn == nil || generation.Stopped() {
+		return 0, ErrSessionClosed
+	}
+	if _, ok := conn.(*gettyWSConn); ok {
+		if pkgBytes, ok := pkg.([]byte); ok {
+			if err := s.checkWebsocketPayload(len(pkgBytes)); err != nil {
+				return 0, perrors.WithStack(err)
 			}
 		}
-		return conn.Send(pkg)
 	}
-	return 0, nil
+	return conn.Send(pkg)
 }
 
 func (s *session) ReadTimeout() time.Duration {
