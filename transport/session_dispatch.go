@@ -127,8 +127,8 @@ func (s *session) handlePackage() {
 	}()
 
 	if _, ok := s.Connection.(*gettyTCPConn); ok {
-		if reader := s.readerSnapshot(); reader == nil {
-			errStr := fmt.Sprintf("session{name:%s, conn:%#v, reader:%#v}", s.name, s.Connection, reader)
+		if s.readerSnapshot() == nil {
+			errStr := fmt.Sprintf("session %s: reader is nil", s.sessionToken())
 			log.Error(errStr)
 			panic(errStr)
 		}
@@ -140,8 +140,8 @@ func (s *session) handlePackage() {
 		// #130 item 6: without a reader the datagram loop panics on the first
 		// datagram with an obscure nil dereference. Fail with the same
 		// configuration error as the TCP branch, naming the real problem.
-		if reader := s.readerSnapshot(); reader == nil {
-			errStr := fmt.Sprintf("session{name:%s, conn:%#v, reader:%#v}", s.name, s.Connection, reader)
+		if s.readerSnapshot() == nil {
+			errStr := fmt.Sprintf("session %s: reader is nil", s.sessionToken())
 			log.Error(errStr)
 			panic(errStr)
 		}
